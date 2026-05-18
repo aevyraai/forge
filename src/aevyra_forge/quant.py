@@ -67,12 +67,17 @@ _PRE_QUANTIZED_NAMESPACES = ["neuralmagic", "RedHatAI", "Quant-Anything"]
 
 # Known pre-quantized model shortcuts: model_id_fragment → quant_method → hf_id
 _PRE_QUANTIZED_REGISTRY: dict[str, dict[str, str]] = {
-    "Qwen/Qwen3-8B":      {"int4_awq": "Qwen/Qwen3-8B-AWQ"},
-    "Qwen/Qwen3-4B":      {"int4_awq": "Qwen/Qwen3-4B-AWQ"},
-    "Qwen/Qwen3-1.5B":    {"int4_awq": "Qwen/Qwen3-1.5B-AWQ"},
-    "Qwen/Qwen3-0.6B":    {"int4_awq": "Qwen/Qwen3-0.6B-AWQ"},
+    # Qwen3 — official AWQ (4B+) and RedHatAI W4A16 for all sizes
+    "Qwen/Qwen3-8B":   {"int4_awq": "Qwen/Qwen3-8B-AWQ"},
+    "Qwen/Qwen3-4B":   {"int4_awq": "Qwen/Qwen3-4B-AWQ"},
+    "Qwen/Qwen3-1.7B": {"int4_awq": "RedHatAI/Qwen3-1.7B-quantized.w4a16"},
+    "Qwen/Qwen3-0.6B": {"int4_awq": "RedHatAI/Qwen3-0.6B-quantized.w4a16"},
+    "Qwen/Qwen3-14B":  {"int4_awq": "RedHatAI/Qwen3-14B-quantized.w4a16"},
+    "Qwen/Qwen3-32B":  {"int4_awq": "RedHatAI/Qwen3-32B-quantized.w4a16"},
+    # Llama 3.1
     "meta-llama/Llama-3.1-8B-Instruct":  {"int4_awq": "neuralmagic/Meta-Llama-3.1-8B-Instruct-quantized.w4a16"},
     "meta-llama/Llama-3.1-70B-Instruct": {"int4_awq": "neuralmagic/Meta-Llama-3.1-70B-Instruct-quantized.w4a16"},
+    # Mistral
     "mistralai/Mistral-7B-Instruct-v0.3": {"int4_awq": "neuralmagic/Mistral-7B-Instruct-v0.3-quantized.w4a16"},
 }
 

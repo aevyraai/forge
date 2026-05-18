@@ -46,7 +46,7 @@ def mi300x():
 
 @pytest.fixture
 def t4_recipe(t4):
-    return Recipe(model="Qwen/Qwen3-1.5B", hardware=t4)
+    return Recipe(model="Qwen/Qwen3-1.7B", hardware=t4)
 
 
 @pytest.fixture
@@ -60,7 +60,7 @@ def h100_recipe(h100):
 
 class TestSearchSpace:
     def test_t4_no_fp8(self, t4):
-        space = quant_mod.search_space(t4, "Qwen/Qwen3-1.5B")
+        space = quant_mod.search_space(t4, "Qwen/Qwen3-1.7B")
         assert "int4_awq" in space["method"]
         assert "int8" in space["method"]
         assert "fp8_e4m3" not in space["method"], "T4 (SM 7.5) must not expose fp8_e4m3"
@@ -94,7 +94,7 @@ class TestSearchSpace:
 
 class TestBaselineQuant:
     def test_returns_bf16_on_t4(self, t4):
-        bq = quant_mod.baseline_quant(t4, "Qwen/Qwen3-1.5B")
+        bq = quant_mod.baseline_quant(t4, "Qwen/Qwen3-1.7B")
         assert bq.method == "bf16"
         assert bq.kv_cache_quant == "none"
 
@@ -170,7 +170,7 @@ class TestEstimatedQuantCost:
     def test_pre_quantized_shortcut_is_free(self, t4_recipe):
         # Qwen3-1.5B has a known AWQ pre-quantized model
         target = QuantRecipe(method="int4_awq", kv_cache_quant="none")
-        recipe = Recipe(model="Qwen/Qwen3-1.5B", hardware=t4_recipe.hardware)
+        recipe = Recipe(model="Qwen/Qwen3-1.7B", hardware=t4_recipe.hardware)
         cost = quant_mod.estimated_quant_cost_s(recipe, target)
         assert cost == 0.0, "Pre-quantized shortcut should report 0s cost"
 
@@ -185,10 +185,10 @@ class TestWouldUsePreQuantized:
         result = quant_mod.would_use_pre_quantized("Qwen/Qwen3-8B", target)
         assert result == "Qwen/Qwen3-8B-AWQ"
 
-    def test_qwen3_1_5b_int4_awq_has_shortcut(self):
+    def test_qwen3_1_7b_int4_awq_has_shortcut(self):
         target = QuantRecipe(method="int4_awq")
-        result = quant_mod.would_use_pre_quantized("Qwen/Qwen3-1.5B", target)
-        assert result == "Qwen/Qwen3-1.5B-AWQ"
+        result = quant_mod.would_use_pre_quantized("Qwen/Qwen3-1.7B", target)
+        assert result == "RedHatAI/Qwen3-1.7B-quantized.w4a16"
 
     def test_unknown_model_returns_none(self):
         target = QuantRecipe(method="int4_awq")
@@ -210,15 +210,15 @@ class TestQuantizeCache:
         from aevyra_forge.quantize import _checkpoint_path, _model_hash, _recipe_hash
 
         target = QuantRecipe(method="int4_awq", kv_cache_quant="none")
-        p1 = _checkpoint_path("Qwen/Qwen3-1.5B", target, tmp_path)
-        p2 = _checkpoint_path("Qwen/Qwen3-1.5B", target, tmp_path)
+        p1 = _checkpoint_path("Qwen/Qwen3-1.7B", target, tmp_path)
+        p2 = _checkpoint_path("Qwen/Qwen3-1.7B", target, tmp_path)
         assert p1 == p2
 
     def test_different_model_different_path(self, tmp_path):
         from aevyra_forge.quantize import _checkpoint_path
 
         target = QuantRecipe(method="int4_awq", kv_cache_quant="none")
-        p1 = _checkpoint_path("Qwen/Qwen3-1.5B", target, tmp_path)
+        p1 = _checkpoint_path("Qwen/Qwen3-1.7B", target, tmp_path)
         p2 = _checkpoint_path("Qwen/Qwen3-8B", target, tmp_path)
         assert p1 != p2
 
