@@ -46,11 +46,11 @@ vllm = ["vllm>=0.10"]
 # AMD-specific extras (ROCm, Quark, AITER) — placeholder for future
 amd = []
 # Layer 2 quantization — llm-compressor drives INT4/INT8 calibration
-quant = ["llm-compressor>=0.4.0", "transformers>=4.40", "datasets>=2.19"]
+quant = ["llmcompressor>=0.4.0", "transformers>=4.40", "datasets>=2.19"]
 # Notebook execution (CI smoke test + Colab)
 notebooks = ["pandas>=2.0", "nbconvert>=7.0", "nbclient>=0.9", "ipykernel>=6.0"]
 # Everything
-all = ["openai>=2.31.0", "vllm>=0.10", "llm-compressor>=0.4.0", "transformers>=4.40", "datasets>=2.19"]
+all = ["openai>=2.31.0", "vllm>=0.10", "llmcompressor>=0.4.0", "transformers>=4.40", "datasets>=2.19"]
 # Development
 dev = [
     "pytest>=9.0",
