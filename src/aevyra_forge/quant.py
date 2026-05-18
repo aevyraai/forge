@@ -74,6 +74,13 @@ _PRE_QUANTIZED_REGISTRY: dict[str, dict[str, str]] = {
     "Qwen/Qwen3-0.6B": {"int4_awq": "RedHatAI/Qwen3-0.6B-quantized.w4a16"},
     "Qwen/Qwen3-14B":  {"int4_awq": "RedHatAI/Qwen3-14B-quantized.w4a16"},
     "Qwen/Qwen3-32B":  {"int4_awq": "RedHatAI/Qwen3-32B-quantized.w4a16"},
+    # Qwen2.5 — official AWQ, works with vLLM 0.6+
+    "Qwen/Qwen2.5-0.5B":            {"int4_awq": "Qwen/Qwen2.5-0.5B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-1.5B":            {"int4_awq": "Qwen/Qwen2.5-1.5B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-1.5B-Instruct":   {"int4_awq": "Qwen/Qwen2.5-1.5B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-7B-Instruct":     {"int4_awq": "Qwen/Qwen2.5-7B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-14B-Instruct":    {"int4_awq": "Qwen/Qwen2.5-14B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-32B-Instruct":    {"int4_awq": "Qwen/Qwen2.5-32B-Instruct-AWQ"},
     # Llama 3.1
     "meta-llama/Llama-3.1-8B-Instruct":  {"int4_awq": "neuralmagic/Meta-Llama-3.1-8B-Instruct-quantized.w4a16"},
     "meta-llama/Llama-3.1-70B-Instruct": {"int4_awq": "neuralmagic/Meta-Llama-3.1-70B-Instruct-quantized.w4a16"},
