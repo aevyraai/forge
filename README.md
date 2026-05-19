@@ -81,6 +81,13 @@ pip install vllm                       # NVIDIA
 pip install vllm --extra-index-url ... # AMD ROCm — follow vLLM's ROCm guide
 ```
 
+> **Colab / pre-installed environments** — uninstall `torchvision` before
+> installing vLLM to avoid an MKL conflict that crashes the vLLM subprocess:
+> ```bash
+> pip uninstall -y torchvision
+> pip install "vllm==0.19.0"   # last release with CUDA 12 support
+> ```
+
 | Provider | Extra | Env var |
 |---|---|---|
 | **Anthropic** | _(included)_ | `ANTHROPIC_API_KEY` |
@@ -117,6 +124,24 @@ View results:
 ```bash
 aevyra-forge report .forge/
 ```
+
+### Key CLI flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--max-experiments N` | 50 | Global experiment cap across all layers |
+| `--max-hours H` | 12.0 | Wall-clock time limit |
+| `--max-config-experiments N` | — | Cap Layer 1 config tuning at N experiments, then escalate to quant regardless of convergence |
+| `--max-quant-experiments N` | — | Cap Layer 2 quant experiments |
+| `--skip-config` | false | Skip Layer 1 entirely — go straight to Layer 2 quant |
+| `--skip-quant` | false | Skip Layer 2 quantization |
+| `--skip-kernel` | false | Skip Layer 3 kernel synthesis |
+| `--llm provider/model` | `anthropic/claude-sonnet-4-6` | LLM for the agent |
+| `--concurrency N` | 8 | Concurrent requests during bench (T4/A10: 8–16, A100/H100: 32–64) |
+| `--run-dir PATH` | `.forge` | Custom store directory |
+
+On constrained hardware (e.g. T4) where config search space is small, use
+`--max-config-experiments 3` to avoid burning time on Layer 1 before moving to quant.
 
 ```
 === Forge Report: .forge/runs/001_2026-05-13T04-10-00 ===
@@ -269,14 +294,54 @@ aevyra-forge tune resume             # resume latest interrupted run
 
 ## Tuning layers
 
-| Layer | What it tunes | v0 status |
+| Layer | What it tunes | Status |
 |---|---|---|
 | **1. Config** | vLLM serving args: batching, caching, parallelism | ✅ Functional |
-| **2. Quantization** | INT4/FP8/INT8, KV cache precision | Scaffolded (v0.2) |
+| **2. Quantization** | INT4 AWQ / INT8 / FP8 E4M3, KV cache precision | ✅ Functional |
 | **3. Kernel synthesis** | Custom kernels via AutoKernel hook | Scaffolded (v0.3) |
 
 Layer 1 has the highest leverage per experiment because it requires no
-recompilation. Forge escalates to Layer 2 when Layer 1 converges.
+recompilation. Forge automatically escalates to Layer 2 when the Layer 1
+search converges (no experiment improves score by more than `--min-improvement-pct`).
+
+### Layer 2 — workload-aware quantization
+
+When Layer 1 converges, Forge checks HF Hub for a pre-quantized checkpoint. If
+one exists (e.g. `Qwen/Qwen3-8B-AWQ`), it loads it directly at zero calibration
+cost. If not, it runs INT4 AWQ calibration using prompts sampled from your
+workload JSONL — not a generic corpus.
+
+```bash
+# Full L1 + L2 run — Forge escalates automatically
+aevyra-forge tune \
+  --model Qwen/Qwen2.5-3B \
+  --device cuda \
+  --workload my_traffic.jsonl \
+  --max-hours 4
+
+# Skip straight to Layer 2 (quantize only, no config search)
+aevyra-forge tune \
+  --model Qwen/Qwen2.5-3B \
+  --device cuda \
+  --workload my_traffic.jsonl \
+  --start-layer 2
+```
+
+**Hardware gates** — Forge enforces quantization method availability at the hardware level:
+
+| GPU | INT4 AWQ | INT8 | FP8 E4M3 |
+|---|---|---|---|
+| T4 (SM 7.5) | ✅ | ✅ | ✗ |
+| A100 (SM 8.0) | ✅ | ✅ | ✗ |
+| H100 / H200 (SM 9.0) | ✅ | ✅ | ✅ |
+| AMD MI300X (CDNA3) | ✅ | ✅ | ✅ |
+
+**Expected gains on T4 + Qwen2.5-3B:**
+- Layer 1 (config tuned, BF16): baseline
+- Layer 2 (INT4 AWQ, workload-calibrated): +40–60% throughput
+
+To explore Layer 2 interactively, see the
+[Colab notebook](https://colab.research.google.com/github/aevyraai/forge/blob/main/notebooks/forge_quant.ipynb).
 
 ## Development
 

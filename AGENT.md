@@ -53,9 +53,8 @@ expensive last):
 | **2. Quantization** | INT4/FP8/INT8, KV cache precision, per-layer hints, calibration data | ~15-30 min | Additional 20-40% |
 | **3. Kernel synthesis** | Custom kernels for the model's hot paths on the target hardware | ~30-90 min | Additional 10-30% (ceiling uncapper) |
 
-**v0 ships Layer 1 only.** Layer 2 and Layer 3 are scaffolded for
-future implementation; their module files exist but raise
-`NotImplementedError`.
+**Layer 1 (Config) and Layer 2 (Quantization) are fully implemented.**
+Layer 3 is scaffolded; its module file exists but raises `NotImplementedError`.
 
 ### The differentiators (why Forge vs. FireOptimizer / Baseten / NIM)
 
@@ -89,7 +88,8 @@ future implementation; their module files exist but raise
 | `agent.py` | ✅ Done | Single LLM call, structured JSON output |
 | `llm.py` | ✅ Done | `provider/model` factory; Anthropic + OpenAI-compat |
 | `config.py` | 🔧 Partial | Search space defined; mutation wired |
-| `quant.py` | 🚧 Stub | `NotImplementedError` — v0.2 |
+| `quant.py` | ✅ Done | Layer 2 orchestration: HF Hub pre-quant lookup, INT4 AWQ / INT8 / FP8 E4M3, hardware gates |
+| `quantize.py` | ✅ Done | llmcompressor calibration; `quantize()` + `quantize_subprocess()` for process isolation |
 | `kernel.py` | 🚧 Stub | `NotImplementedError` — v0.3 |
 | `tests/` | ✅ Done | 79 unit tests; no GPU required |
 
@@ -108,8 +108,9 @@ src/aevyra_forge/
 ├── workload.py            # Workload trace ingestion (JSONL, synthetic, Langfuse adapter)
 ├── runner.py              # vLLM server lifecycle: start, warmup, stop, restart-with-new-recipe
 ├── config.py              # Layer 1: vLLM config search space + mutation operators
-├── quant.py               # Layer 2: quantization recipe selection    [v0: stub]
-├── kernel.py              # Layer 3: AutoKernel integration hook      [v0: stub]
+├── quant.py               # Layer 2: quantization orchestration (HF Hub lookup, method selection, hardware gates)
+├── quantize.py            # Layer 2: llmcompressor calibration; quantize() + quantize_subprocess()
+├── kernel.py              # Layer 3: AutoKernel integration hook      [v0.3: stub]
 ├── result.py              # ForgeStore + ForgeRun: run persistence, resume, audit trail
 ├── llm.py                 # LLMFn type + provider/model factory (Anthropic, OpenAI-compat, local)
 ├── playbook.md            # Bundled default playbook (copied from playbooks/default.md)
@@ -530,6 +531,10 @@ class ForgeConfig:
     exploration_interval: int = 4
     dry_run: bool = False
     vllm_startup_timeout_s: int = 600      # 10 min — first start includes weight download
+    skip_layers: list[str] = field(default_factory=list)
+    # Per-layer experiment caps — e.g. {"config": 3, "quant": 5}
+    # When a layer hits its cap, the orchestrator escalates regardless of convergence.
+    max_experiments_per_layer: dict[str, int] = field(default_factory=dict)
 
 class Orchestrator:
     def __init__(
@@ -567,6 +572,21 @@ aevyra-forge tune \
   --max-experiments 50 \
   --max-hours 12.0
 
+# Skip Layer 1 — go straight to Layer 2 quantization
+aevyra-forge tune \
+  --model Qwen/Qwen2.5-3B \
+  --device cuda \
+  --workload examples/sample_workload.jsonl \
+  --skip-config
+
+# Cap per-layer budgets (useful on constrained hardware like T4)
+aevyra-forge tune \
+  --model Qwen/Qwen2.5-3B \
+  --device cuda \
+  --workload examples/sample_workload.jsonl \
+  --max-config-experiments 3 \
+  --max-quant-experiments 5
+
 # Resume latest interrupted run (zero args — all config read from config.json)
 aevyra-forge tune resume
 
@@ -585,6 +605,16 @@ placeholder (use with `--dry-run`).
 All CLI flags except `--model`, `--workload`, and `--device` have
 defaults and are persisted to `config.json` at run start so
 `aevyra-forge tune resume` needs zero arguments.
+
+Key layer-control flags for `tune`:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--skip-config` | false | Skip Layer 1 entirely — go straight to Layer 2 quant |
+| `--skip-quant` | false | Skip Layer 2 quantization |
+| `--skip-kernel` | false | Skip Layer 3 kernel synthesis |
+| `--max-config-experiments N` | — | Cap Layer 1 at N experiments before escalating |
+| `--max-quant-experiments N` | — | Cap Layer 2 at N experiments |
 
 ### `agent.py`
 
@@ -695,9 +725,18 @@ def format_for_agent(playbook: Playbook, hardware: HardwareSpec, layer: str) -> 
 11. `tests/` — 79 unit tests (workload, recipe, result, playbook, cli).
 12. CI — lint (ruff + mypy) + unit tests on Python 3.10/3.11/3.12.
 
-### Out of scope for v0
+### Done ✅ (Layer 2 additions)
 
-- Layer 2 (`quant.py` raises `NotImplementedError`)
+13. `quant.py` — Layer 2 orchestration: HF Hub pre-quantized checkpoint lookup (zero calibration cost),
+    INT4 AWQ / INT8 / FP8 E4M3 method selection, hardware gates (SM version + ROCm checks).
+14. `quantize.py` — llmcompressor calibration with workload-sampled data. `quantize_subprocess()`
+    runs each calibration in a fresh spawned process to prevent llmcompressor global session state
+    from leaking across experiments.
+15. `--skip-config` / `--max-config-experiments` / `--max-quant-experiments` CLI flags.
+16. Per-layer experiment budgets in `ForgeConfig.max_experiments_per_layer`.
+
+### Out of scope (still)
+
 - Layer 3 (`kernel.py` raises `NotImplementedError`)
 - Engines other than vLLM
 - Reflex hook to optimize the playbook

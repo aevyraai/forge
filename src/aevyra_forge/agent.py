@@ -35,6 +35,53 @@ if TYPE_CHECKING:
     from aevyra_forge.orchestrator import Experiment
 
 
+_QUANT_AGENT_PROMPT = """\
+You are the decision agent for Forge — an autonomous LLM serving autotuner.
+Layer 1 (config search) has converged. You are now driving Layer 2: quantization.
+
+# Workload summary
+{workload_summary}
+
+# Hardware
+{hardware}
+
+# Layer 1 best result
+{l1_best}
+
+# Quantization experiments tried so far this session
+{quant_history_text}
+
+# Available quantization methods for this hardware
+{available_methods}
+
+# Your task
+Pick ONE quantization method to try next. Return STRICT JSON and no other commentary:
+
+{{
+  "rationale": "<2-4 sentences: why this method, expected throughput gain, any accuracy risk>",
+  "mutation": {{
+    "layer": "quant",
+    "changes": {{ "method": "<method_name>" }}
+  }},
+  "expected_throughput_delta_pct": <number>,
+  "expected_accuracy_delta": <number>
+}}
+
+Rules:
+- Only pick methods listed in Available quantization methods above.
+- Do not retry a method that already appears in the experiment history.
+- If all viable methods have been tried, return mutation.changes = {{}} to end Layer 2.
+- You cannot skip Layer 2 entirely — the user controls that via CLI flags.
+  Your job is to find the best quantization method for this hardware + workload.
+- Guidance by hardware:
+    * T4 / A100 (SM ≤ 8.0): prefer int4_awq (biggest bandwidth gain) then int8.
+    * H100 / H200 / MI300X (SM ≥ 8.9 / CDNA3): prefer fp8_e4m3_dynamic (calibration-free,
+      near-lossless) then fp8_e4m3 (static) then int4_awq.
+- int4_awq roughly halves weight memory → 40-60% more throughput on bandwidth-bound GPUs.
+  int8 is safer (less quantization error) but gives only ~15-25% gain.
+  fp8_e4m3 matches int8 accuracy with hardware-native ops on supported GPUs.
+"""
+
 _AGENT_PROMPT = """\
 You are the decision agent for Forge — an autonomous LLM serving autotuner.
 
@@ -57,6 +104,9 @@ You are the decision agent for Forge — an autonomous LLM serving autotuner.
 {search_space_text}
 
 # Playbook
+IMPORTANT: The "Search space" table above lists the ONLY legal values for this
+run. The ranges mentioned in the playbook below are general guidelines — where
+they conflict with the search space table, the search space table wins.
 {playbook_text}
 
 # Your task
@@ -75,7 +125,7 @@ and no other commentary:
 
 Constraints:
 - ``changes`` must reference fields legal at the chosen layer.
-- Values must be inside the playbook's stated ranges.
+- Values must be inside the "Search space" table above — not the playbook's general ranges.
 - Do not retry a (field, value) pair that already appeared in a CRASH or FAIL experiment.
 - Memory relationships (CRITICAL — read before touching memory knobs):
     * KV cache budget = gpu_memory_utilization × total_vram − model_weights
@@ -251,6 +301,100 @@ def propose_next_experiment(
     for key in ("rationale", "mutation"):
         if key not in parsed:
             raise AgentError(f"Agent response missing required key {key!r}. Parsed: {parsed}")
+
+    return AgentDecision(
+        rationale=str(parsed.get("rationale", "")),
+        mutation=parsed.get("mutation", {}),
+        expected_throughput_delta_pct=parsed.get("expected_throughput_delta_pct"),
+        expected_accuracy_delta=parsed.get("expected_accuracy_delta"),
+        raw_response=raw,
+    )
+
+
+def propose_quant_experiment(
+    *,
+    history: list[Experiment],
+    available_methods: list[str],
+    hardware: str,
+    model: str,
+    workload: Workload,
+    llm: LLMFn,
+    l1_best_score: float,
+    l1_best_throughput: float,
+) -> AgentDecision:
+    """Single LLM call for Layer 2 — agent picks which quantization method to try next.
+
+    Unlike propose_next_experiment(), there is no search space validation here:
+    the agent can only pick from ``available_methods`` (hardware-gated by the
+    orchestrator before this call).  The orchestrator runs calibration +
+    benchmark and loops back until the agent returns empty changes or budget runs out.
+    """
+    import json
+    import re
+
+    # Separate quant experiments from the full history so the prompt stays focused
+    quant_exps = [
+        e for e in history if e.agent_decision and e.agent_decision.mutation.get("layer") == "quant"
+    ]
+    quant_lines: list[str] = []
+    for exp in quant_exps:
+        changes = exp.agent_decision.mutation.get("changes", {}) if exp.agent_decision else {}
+        method = changes.get("method", "?")
+        score_str = f"{exp.score:.1f}" if exp.score is not None else "n/a"
+        status = exp.bench_result.status if exp.bench_result else "PENDING"
+        kept = "KEPT" if exp.kept else "REVERTED"
+        rationale = exp.agent_decision.rationale[:80] if exp.agent_decision else ""
+        line = f"  {method:20s}  score={score_str}  {status}  {kept}  rationale={rationale!r}"
+        if exp.bench_result and exp.bench_result.error and status in ("CRASH", "FAIL"):
+            line += f"  error={exp.bench_result.error.replace(chr(10), ' ')[:150]!r}"
+        quant_lines.append(line)
+    quant_history_text = "\n".join(quant_lines) if quant_lines else "  (none yet)"
+
+    methods_text = "\n".join(f"  - {m}" for m in available_methods)
+    l1_best = f"score={l1_best_score:.1f}  throughput={l1_best_throughput:.1f} tok/s  (this is the bar to beat)"
+
+    prompt = _QUANT_AGENT_PROMPT.format(
+        workload_summary=workload.summary(),
+        hardware=hardware,
+        l1_best=l1_best,
+        quant_history_text=quant_history_text,
+        available_methods=methods_text,
+    )
+
+    raw = llm(prompt)
+
+    def _parse(text: str) -> dict:
+        try:
+            return json.loads(text.strip())
+        except json.JSONDecodeError:
+            pass
+        match = re.search(r"```(?:json)?\s*([\s\S]+?)```", text)
+        if match:
+            try:
+                return json.loads(match.group(1).strip())
+            except json.JSONDecodeError:
+                pass
+        match = re.search(r"\{[\s\S]+\}", text)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError:
+                pass
+        raise AgentError(f"Could not parse JSON from quant agent response:\n{text[:500]}")
+
+    parsed = _parse(raw)
+    for key in ("rationale", "mutation"):
+        if key not in parsed:
+            raise AgentError(f"Quant agent response missing key {key!r}. Parsed: {parsed}")
+
+    # Validate the chosen method is in the allowed set (guard against hallucination)
+    changes = parsed.get("mutation", {}).get("changes", {})
+    chosen = changes.get("method")
+    if chosen and chosen not in available_methods:
+        raise AgentError(
+            f"Agent chose method {chosen!r} which is not in available_methods={available_methods}. "
+            "Treating as invalid — orchestrator will retry."
+        )
 
     return AgentDecision(
         rationale=str(parsed.get("rationale", "")),

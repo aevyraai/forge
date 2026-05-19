@@ -71,6 +71,32 @@ class ForgeConfig:
     exploration_interval: int = 4  # reset to global best every N experiments
     dry_run: bool = False
     vllm_startup_timeout_s: int = 600  # 10 min — first start includes weight download
+    skip_layers: list[str] = None  # e.g. ["quant"] or ["quant", "kernel"]
+    max_experiments_per_layer: dict = None  # e.g. {"config": 3, "quant": 5}
+
+    def __post_init__(self) -> None:
+        if self.skip_layers is None:
+            self.skip_layers = []
+        if self.max_experiments_per_layer is None:
+            self.max_experiments_per_layer = {}
+
+    def effective_max_experiments(self) -> int:
+        """Display-friendly budget cap.
+
+        If per-layer caps are set, the effective total is 1 (baseline) plus
+        the sum of all per-layer caps for non-skipped layers — capped at
+        ``max_experiments``.  Falls back to ``max_experiments`` when no
+        per-layer caps are configured.
+        """
+        if not self.max_experiments_per_layer:
+            return self.max_experiments
+        layers = ["config", "quant", "kernel"]
+        total = 1  # baseline always runs
+        for layer in layers:
+            if layer not in self.skip_layers:
+                cap = self.max_experiments_per_layer.get(layer)
+                total += cap if cap is not None else self.max_experiments
+        return min(total, self.max_experiments)
 
 
 class Orchestrator:
@@ -131,7 +157,7 @@ class Orchestrator:
         self._run_start = time.time()
         self._runner = None
         self._runner_args: list[str] = []
-        current_layer = "config"
+        current_layer = self._first_layer()
 
         # Create a new numbered run directory via ForgeStore, or use a bare
         # ForgeRun passed directly (backward compat).
@@ -169,7 +195,9 @@ class Orchestrator:
 
         try:
             # Run baseline experiment
-            logger.info("forge ┌─ experiment 0/%d  [baseline]", self.cfg.max_experiments)
+            logger.info(
+                "forge ┌─ experiment 0/%d  [baseline]", self.cfg.effective_max_experiments()
+            )
             baseline_exp = self._run_one(baseline_recipe, agent_decision=None)
             baseline_exp.kept = True
             run_handle.append(baseline_exp)
@@ -189,6 +217,24 @@ class Orchestrator:
                 # Maybe escalate layer
                 if self.cfg.layer_escalation:
                     current_layer = self._should_escalate(history, current_layer)
+
+                # ── Layer 2: quantization ────────────────────────────────────
+                if current_layer == "quant":
+                    current_recipe, best_score, history = self._run_quant_layer(
+                        current_recipe=current_recipe,
+                        best_score=best_score,
+                        run_handle=run_handle,
+                        history=history,
+                    )
+                    # Quant layer is a one-shot pass — move straight to kernel
+                    current_layer = "kernel"
+                    continue
+                # ─────────────────────────────────────────────────────────────
+
+                # ── Layer 3: kernel (not yet implemented) ────────────────────
+                if current_layer == "kernel":
+                    break
+                # ─────────────────────────────────────────────────────────────
 
                 # Periodic re-exploration: reset to global best every N experiments
                 # so the agent can explore branches it couldn't reach from the
@@ -214,7 +260,7 @@ class Orchestrator:
                 logger.info(
                     "forge │  experiment %d/%d — asking agent...",
                     exp_n,
-                    self.cfg.max_experiments,
+                    self.cfg.effective_max_experiments(),
                 )
                 _tokens_before = getattr(self.llm, "tokens_used", 0)
                 try:
@@ -241,7 +287,7 @@ class Orchestrator:
                 logger.info(
                     "forge ┌─ experiment %d/%d",
                     exp_n,
-                    self.cfg.max_experiments,
+                    self.cfg.effective_max_experiments(),
                 )
                 logger.info("forge │  rationale : %s", decision.rationale)
                 logger.info("forge │  mutation  : %s", decision.mutation.get("changes", {}))
@@ -427,7 +473,7 @@ class Orchestrator:
         self._runner_args = []
         current_recipe = best_exp.recipe
         best_score = best_exp.score or 0.0
-        current_layer = "config"
+        current_layer = self._first_layer()
 
         logger.info(
             "forge │  resuming run %s — %d experiments, best=%.1f tok/s",
@@ -445,7 +491,7 @@ class Orchestrator:
                 logger.info(
                     "forge │  experiment %d/%d — asking agent...",
                     exp_n,
-                    self.cfg.max_experiments,
+                    self.cfg.effective_max_experiments(),
                 )
 
                 try:
@@ -670,6 +716,252 @@ class Orchestrator:
     # Helpers
     # ------------------------------------------------------------------
 
+    def _run_quant_layer(
+        self,
+        *,
+        current_recipe: "Recipe",
+        best_score: float,
+        run_handle: "ForgeRun",
+        history: "list[Experiment]",
+    ) -> "tuple[Recipe, float, list[Experiment]]":
+        """Agent-driven Layer 2 quantization pass.
+
+        The agent decides which method to try next (one LLM call per attempt),
+        informed by hardware, workload, and the full L1 + L2 history so far.
+        The loop continues until the agent returns empty changes, all methods
+        are exhausted, or the budget runs out.
+
+        Calibration errors are caught and logged as failed experiments so the
+        agent sees them and can pick a different method — users never see raw
+        llmcompressor stack traces.
+
+        Returns the updated (current_recipe, best_score, history) tuple.
+        """
+        import copy
+        import time
+        import uuid
+        from pathlib import Path as _Path
+
+        from aevyra_forge import quant as quant_mod
+        from aevyra_forge.agent import AgentError
+        from aevyra_forge.recipe import QuantRecipe
+
+        # Always calibrate from the original bf16 base model, not from a
+        # previously quantized checkpoint.  After int4_awq is kept, current_recipe
+        # .model points to the int4 checkpoint — using that as the calibration
+        # source for int8 causes CompressedLinear errors.
+        base_model = current_recipe.model
+
+        # Hardware-gated methods — only offer what this GPU can run.
+        # Order: int8 before int4_awq so the safer method runs first.
+        space = quant_mod.search_space(current_recipe.hardware, base_model)
+        _method_order = ["int8", "int4_awq", "fp8_e4m3_dynamic", "fp8_e4m3"]
+        available_methods: list[str] = sorted(
+            space.get("method", []),
+            key=lambda m: _method_order.index(m) if m in _method_order else 99,
+        )
+
+        logger.info(
+            "forge │  ── Layer 2: quantization (agent-driven, %d methods available: %s)",
+            len(available_methods),
+            ", ".join(available_methods),
+        )
+
+        _agent_retries = 0
+        _MAX_AGENT_RETRIES = 3
+
+        while not self._budget_exhausted(history):
+            # Already-tried methods (successful calibration + bench, regardless of kept)
+            tried_methods = {
+                e.agent_decision.mutation.get("changes", {}).get("method")
+                for e in history
+                if e.agent_decision
+                and e.agent_decision.mutation.get("layer") == "quant"
+                and not e.id.startswith("quant-fail-")  # calibration failures are retryable
+            }
+            remaining = [m for m in available_methods if m not in tried_methods]
+            if not remaining:
+                logger.info("forge │  L2 all available methods tried — exiting quant layer")
+                break
+
+            # Ask the agent which method to try
+            logger.info("forge │  L2 asking agent (%d methods remaining)...", len(remaining))
+            l1_best_exp = next(
+                (
+                    e
+                    for e in reversed(history)
+                    if e.kept
+                    and e.agent_decision
+                    and e.agent_decision.mutation.get("layer") == "config"
+                ),
+                history[0] if history else None,
+            )
+            l1_throughput = (
+                l1_best_exp.bench_result.throughput_tokens_per_sec
+                if l1_best_exp and l1_best_exp.bench_result
+                else 0.0
+            )
+
+            try:
+                from aevyra_forge import agent as agent_mod
+
+                decision = agent_mod.propose_quant_experiment(
+                    history=history,
+                    available_methods=remaining,
+                    hardware=current_recipe.hardware.label(),
+                    model=current_recipe.model,
+                    workload=self.workload,
+                    llm=self.llm,
+                    l1_best_score=best_score,
+                    l1_best_throughput=l1_throughput,
+                )
+                _agent_retries = 0
+            except (AgentError, Exception) as exc:
+                _agent_retries += 1
+                logger.warning(
+                    "forge │  L2 agent call failed (%d/%d): %s",
+                    _agent_retries,
+                    _MAX_AGENT_RETRIES,
+                    exc,
+                )
+                if _agent_retries >= _MAX_AGENT_RETRIES:
+                    logger.warning("forge │  L2 agent failed too many times — exiting quant layer")
+                    break
+                continue
+
+            # Empty changes = agent signals Layer 2 is done
+            chosen_method = decision.mutation.get("changes", {}).get("method")
+            if not chosen_method:
+                logger.info("forge │  L2 agent returned empty changes — exiting quant layer")
+                break
+
+            logger.info("forge │  L2 agent chose: %s — %s", chosen_method, decision.rationale)
+
+            target_quant = QuantRecipe(method=chosen_method, kv_cache_quant="none")
+
+            # Fast path: pre-quantized checkpoint on HF Hub
+            pre_q = quant_mod.would_use_pre_quantized(current_recipe.model, target_quant)
+            if pre_q:
+                logger.info("forge │  L2 [%s] pre-quantized shortcut: %s", chosen_method, pre_q)
+                quant_model_id = pre_q
+            else:
+                cost_s = quant_mod.estimated_quant_cost_s(current_recipe, target_quant)
+                logger.info(
+                    "forge │  L2 [%s] no shortcut — calibrating (~%.0fs)", chosen_method, cost_s
+                )
+                # Stop vLLM before calibration so it releases VRAM — accelerate
+                # will otherwise partially offload the calibration model to CPU,
+                # causing tensor device mismatches during forward passes.
+                self._stop_runner()
+                import gc as _gc
+                import torch as _torch
+
+                _gc.collect()
+                if _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+
+                t0 = time.time()
+                cache_dir = _Path(".forge/quant_cache")
+                try:
+                    from aevyra_forge.quantize import quantize_subprocess
+
+                    checkpoint_path = quantize_subprocess(
+                        model=base_model,
+                        target=target_quant,
+                        calibration_jsonl=_Path(self.workload_path) if self.workload_path else None,
+                        cache_dir=cache_dir,
+                    )
+                    quant_model_id = str(checkpoint_path)
+                    logger.info(
+                        "forge │  L2 [%s] calibration done in %.0fs → %s",
+                        chosen_method,
+                        time.time() - t0,
+                        checkpoint_path,
+                    )
+                except Exception as exc:
+                    elapsed = time.time() - t0
+                    logger.warning(
+                        "forge │  L2 [%s] calibration failed after %.0fs: %s",
+                        chosen_method,
+                        elapsed,
+                        exc,
+                    )
+                    fail_exp = Experiment(
+                        id=f"quant-fail-{chosen_method}-{len(history)}",
+                        recipe=current_recipe,
+                        agent_decision=decision,
+                        bench_result=BenchResult(
+                            throughput_tokens_per_sec=0.0,
+                            p50_latency_ms=0.0,
+                            p99_latency_ms=0.0,
+                            ttft_ms=0.0,
+                            tpot_ms=0.0,
+                            peak_vram_mb=0,
+                            max_concurrent_seqs=0,
+                            accuracy_score=None,
+                            accuracy_delta_vs_baseline=None,
+                            recipe_id=current_recipe.id,
+                            workload_id=self.workload.metadata.get("id", "default"),
+                            bench_duration_s=elapsed,
+                            status="CRASH",
+                            error=str(exc),
+                        ),
+                        score=0.0,
+                        kept=False,
+                    )
+                    run_handle.append(fail_exp)
+                    history = run_handle.history()
+                    continue  # agent will see the failure and pick a different method
+
+            # Benchmark the quantized model.
+            # Lower gpu_memory_utilization slightly for quant bench — the
+            # calibration model may leave residual CUDA allocator state that
+            # gc+empty_cache can't fully reclaim, so we need a small buffer.
+            quant_recipe = copy.deepcopy(current_recipe)
+            quant_recipe.model = quant_model_id
+            quant_recipe.quant = target_quant
+            quant_recipe.parent_id = current_recipe.id
+            quant_recipe.generation = current_recipe.generation + 1
+            quant_recipe.id = str(uuid.uuid4())[:8]
+            if quant_recipe.config.gpu_memory_utilization > 0.85:
+                quant_recipe.config.gpu_memory_utilization = 0.85
+
+            exp = self._run_one(quant_recipe, agent_decision=decision)
+
+            improvement_threshold = best_score * (1 + self.cfg.min_improvement_pct / 100)
+            if exp.score is not None and exp.score > improvement_threshold:
+                exp.kept = True
+                gain = 100 * (exp.score - best_score) / max(best_score, 1e-9)
+                current_recipe = quant_recipe
+                best_score = exp.score
+                logger.info(
+                    "forge │  L2 [%s] ✓ KEPT  score=%.1f  +%.1f%% over L1 best",
+                    chosen_method,
+                    exp.score,
+                    gain,
+                )
+            else:
+                exp.kept = False
+                logger.info(
+                    "forge │  L2 [%s] ✗ no improvement (score=%.1f vs best=%.1f)",
+                    chosen_method,
+                    exp.score or 0.0,
+                    best_score,
+                )
+
+            run_handle.append(exp)
+            history = run_handle.history()
+            self._print_table(history)
+
+        return current_recipe, best_score, history
+
+    def _first_layer(self) -> str:
+        """Return the first non-skipped layer (respects --skip-config)."""
+        for layer in ["config", "quant", "kernel"]:
+            if layer not in self.cfg.skip_layers:
+                return layer
+        return "config"  # fallback — orchestrator will terminate immediately
+
     def _should_escalate(self, history: list[Experiment], current_layer: str) -> str:
         """Return the layer to use for the next experiment.
 
@@ -690,15 +982,43 @@ class Orchestrator:
         if idx >= len(_layer_order) - 1:
             return current_layer  # already at kernel level
 
-        # Count recent experiments at current layer
-        recent = [
+        # Count all experiments at current layer
+        layer_exps = [
             e
             for e in history
             if e.agent_decision and e.agent_decision.mutation.get("layer") == current_layer
-        ][-self.cfg.convergence_window :]
+        ]
+        recent = layer_exps[-self.cfg.convergence_window :]
+
+        # Per-layer budget: escalate immediately if the cap is reached
+        layer_cap = self.cfg.max_experiments_per_layer.get(current_layer)
+        if layer_cap is not None and len(layer_exps) >= layer_cap:
+            next_layer = _layer_order[idx + 1]
+            while next_layer in self.cfg.skip_layers:
+                next_idx = _layer_order.index(next_layer) + 1
+                if next_idx >= len(_layer_order):
+                    return current_layer
+                next_layer = _layer_order[next_idx]
+            logger.info(
+                "Layer %s hit per-layer cap (%d experiments) — escalating to %s",
+                current_layer,
+                layer_cap,
+                next_layer,
+            )
+            return next_layer
 
         if len(recent) >= self.cfg.convergence_window and not any(e.kept for e in recent):
             next_layer = _layer_order[idx + 1]
+            # Honour user's skip list — jump over skipped layers
+            while next_layer in self.cfg.skip_layers:
+                next_idx = _layer_order.index(next_layer) + 1
+                if next_idx >= len(_layer_order):
+                    logger.info(
+                        "Layer %s saturated but all remaining layers are skipped — stopping.",
+                        current_layer,
+                    )
+                    return current_layer
+                next_layer = _layer_order[next_idx]
             logger.info(
                 "Layer %s saturated (%d consecutive non-improvements) — escalating to %s",
                 current_layer,
