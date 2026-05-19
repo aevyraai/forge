@@ -57,107 +57,115 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Calibration progress tracker — layer-based
+# Calibration progress — PyTorch forward hooks, no log parsing
 # ---------------------------------------------------------------------------
 
-import re as _re
+import contextlib
+import sys
+import threading
 
 
-_LLMC_LOGGERS = (
-    "llmcompressor",
-    "compressed_tensors",
-    "sparseml",
-    "compress",
-    "compress_module_list",
-)
+def _count_linear_from_config(model_id: str) -> int | None:
+    """Estimate the number of Linear layers to be quantized from HF config.json.
+
+    Avoids loading model weights just to count modules. Returns None if the
+    config is unavailable or the architecture is unrecognised.
+    """
+    try:
+        from transformers import AutoConfig  # type: ignore[import-untyped]
+        cfg = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+    except Exception:
+        return None
+
+    n = getattr(cfg, "num_hidden_layers", None)
+    if n is None:
+        return None
+
+    # Standard decoder-only transformer: per layer we have
+    #   q_proj, k_proj, v_proj, o_proj  (attention)
+    #   gate_proj, up_proj, down_proj   (MLP, SwiGLU/GeGLU)
+    # Plus a single lm_head which we skip (in the ignore list).
+    # GQA models (num_key_value_heads < num_attention_heads) still have 4
+    # separate projection matrices.
+    attn_projs = 4   # q, k, v, o
+    mlp_projs  = 3   # gate, up, down  (SwiGLU default; 2 for plain MLP)
+    # Fall back to 2 if the config suggests a non-gated MLP
+    if not getattr(cfg, "hidden_act", "silu") in ("silu", "gelu_fast", "gelu_pytorch_tanh"):
+        mlp_projs = 2
+    return n * (attn_projs + mlp_projs)
 
 
-class _QuantProgressHandler(logging.Handler):
-    """Intercepts llmcompressor METRIC records and drives a layer-based tqdm bar.
+@contextlib.contextmanager
+def _calibration_progress(hf_model, num_layers: int):
+    """Attach forward hooks to every target Linear module and show a tqdm bar.
 
-    The handler is attached directly to the llmcompressor loggers with
-    propagate=False so records flow to us but NOT to any root/console handler.
-    redirect_stderr in _silence_llmcompressor() catches raw stderr writes
-    (e.g. llmcompressor's own tqdm bars).
+    Each hook fires the first time its module's forward() is called during
+    the oneshot() calibration pass — no log parsing, no timers, no fragile
+    string matching.  Works regardless of llmcompressor internals.
 
-    Result: clean progress output like
-      Calibrating  [████████████----]  28/40 layers  err=2.1  2.3s/layer  ETA 0:00:27
+    The bar is written to stdout so redirect_stderr doesn't affect it.
+    """
+    import torch.nn as nn
+
+    try:
+        from tqdm.auto import tqdm  # type: ignore[import-untyped]
+    except ImportError:
+        yield
+        return
+
+    bar = tqdm(
+        total=num_layers,
+        desc="  Calibrating",
+        unit="layer",
+        dynamic_ncols=True,
+        file=sys.stdout,
+        bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} layers [{elapsed}<{remaining}]",
+    )
+
+    _lock = threading.Lock()
+    _seen: set[int] = set()
+    _hooks: list = []
+
+    def _make_hook(name: str):
+        short = name.split(".")[-1]   # e.g. "k_proj"
+
+        def _hook(module, _input, _output):
+            mid = id(module)
+            with _lock:
+                if mid not in _seen:
+                    _seen.add(mid)
+                    bar.set_postfix_str(short)
+                    bar.update(1)
+
+        return _hook
+
+    for name, module in hf_model.named_modules():
+        if isinstance(module, nn.Linear) and "lm_head" not in name:
+            _hooks.append(module.register_forward_hook(_make_hook(name)))
+
+    try:
+        yield bar
+    finally:
+        for h in _hooks:
+            h.remove()
+        bar.close()
+
+
+def _silence_llmcompressor():
+    """Suppress llmcompressor's raw stderr output (tqdm bars, direct writes).
+
+    We no longer route log records through a custom handler, so this only
+    needs to silence what llmcompressor writes directly to stderr.
     """
 
-    # "Quantizing model.layers.0.self_attn.k_proj" — no trailing "using ..."
-    _RE_LAYER = _re.compile(r"Quantizing\s+([\w.]+)\s*$")
-    _RE_TIME  = _re.compile(r"time\s+([\d.]+)s")
-    _RE_ERROR = _re.compile(r"error\s+([\d.]+)")
+    @contextlib.contextmanager
+    def _ctx():
+        import os
+        with open(os.devnull, "w") as _null:
+            with contextlib.redirect_stderr(_null):
+                yield
 
-    def __init__(self, num_layers: int) -> None:
-        super().__init__(level=0)   # level=0 = accept everything including METRIC
-        import sys
-        try:
-            from tqdm.auto import tqdm  # type: ignore[import-untyped]
-            self._bar = tqdm(
-                total=num_layers,
-                desc="  Calibrating",
-                unit="layer",
-                dynamic_ncols=True,
-                file=sys.stdout,   # stdout — unaffected by redirect_stderr
-                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} layers [{elapsed}<{remaining}]",
-            )
-        except ImportError:
-            self._bar = None
-        self._current_layer = ""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        msg = record.getMessage()
-
-        # Each "Quantizing X" line = one Linear module starting — advance the bar
-        m = self._RE_LAYER.search(msg)
-        if m:
-            self._current_layer = m.group(1).split(".")[-1]   # e.g. "k_proj"
-            if self._bar is not None:
-                self._bar.set_postfix_str(self._current_layer)
-                self._bar.update(1)
-            return
-
-        # METRIC lines carry timing/error — update postfix without advancing
-        t_match = self._RE_TIME.search(msg)
-        e_match = self._RE_ERROR.search(msg)
-        if (t_match or e_match) and self._bar is not None:
-            t = float(t_match.group(1)) if t_match else 0.0
-            e = float(e_match.group(1)) if e_match else 0.0
-            if t or e:
-                self._bar.set_postfix_str(f"{self._current_layer}  err={e:.2f}  {t:.1f}s")
-
-    def close(self) -> None:
-        if self._bar is not None:
-            self._bar.close()
-        super().close()
-
-
-def _attach_progress(num_layers: int) -> _QuantProgressHandler:
-    """Attach our handler to every llmcompressor logger.
-
-    Critical: set propagate=False so records reach our handler only —
-    they never reach root logger handlers and never print to console.
-    Set logger level to NOTSET (0) so every record, including llmcompressor's
-    custom METRIC level, flows through to our handler.
-    """
-    handler = _QuantProgressHandler(num_layers)
-    for name in _LLMC_LOGGERS:
-        lg = logging.getLogger(name)
-        lg.setLevel(logging.NOTSET)   # allow METRIC and everything else through
-        lg.handlers = []
-        lg.addHandler(handler)
-        lg.propagate = False          # <-- records stop here; never reach console
-    return handler
-
-
-def _detach_progress(handler: _QuantProgressHandler) -> None:
-    """Restore loggers and close the progress bar."""
-    handler.close()
-    for name in _LLMC_LOGGERS:
-        lg = logging.getLogger(name)
-        lg.handlers = []
-        lg.propagate = True
+    return _ctx()
 
 
 def _cap_samples(prompts: list[str], requested: int) -> int:
@@ -527,8 +535,9 @@ def _quantize_int4_awq(
     num_samples = _cap_samples(prompts, num_samples)
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
-    # SparseAutoModelForCausalLM was removed in llmcompressor >= 0.4.
-    # The modern API uses standard AutoModelForCausalLM directly.
+    # Estimate layer count from HF config before loading weights — fast, no GPU needed
+    num_linear = _count_linear_from_config(model)
+
     hf_model = AutoModelForCausalLM.from_pretrained(
         model,
         device_map="auto",
@@ -536,37 +545,30 @@ def _quantize_int4_awq(
         trust_remote_code=True,
     )
 
-    # W4A16: 4-bit weights, 16-bit activations — compatible with vLLM's
-    # AWQ kernel on any GPU (no SM requirement beyond baseline CUDA support).
-    recipe = GPTQModifier(
-        targets="Linear",
-        scheme="W4A16",
-        ignore=["lm_head"],
-    )
-
+    # Exact count now that we have the model (config estimate may differ for custom archs)
     import torch
     import torch.nn as nn
     num_linear = sum(
         1 for name, m in hf_model.named_modules()
         if isinstance(m, nn.Linear) and "lm_head" not in name
     )
+
+    recipe = GPTQModifier(targets="Linear", scheme="W4A16", ignore=["lm_head"])
+
     print(f"\n  Starting INT4 AWQ calibration")
-    print(f"  ├─ {num_linear} Linear layers to quantize (looping through each)")
-    print(f"  ├─ {len(prompts)} calibration prompts per layer")
+    print(f"  ├─ {num_linear} Linear layers to quantize")
+    print(f"  ├─ {len(prompts)} calibration prompts")
     print(f"  ├─ Per layer: propagate activations → compute W4A16 scale factors → compress")
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.5 / 60))} min on T4\n")
 
-    # Retry with progressively shorter sequences on OOM or graph-tracing errors.
-    # Users should never have to tune max_seq_len manually — Forge figures it out.
     seq_len_schedule = [max_seq_len, 256, 128]
     last_exc: Exception | None = None
     for seq_len in seq_len_schedule:
         if seq_len < max_seq_len:
             print(f"  ↺  Retrying with max_seq_len={seq_len} to reduce GPU memory pressure...")
         samples = _make_calibration_loader(prompts, tokenizer, num_samples, seq_len)
-        _handler = _attach_progress(num_linear)
         try:
-            with _silence_llmcompressor():
+            with _calibration_progress(hf_model, num_linear), _silence_llmcompressor():
                 oneshot(
                     model=hf_model,
                     dataset=samples,
@@ -574,10 +576,8 @@ def _quantize_int4_awq(
                     output_dir=str(output_dir),
                     save_compressed=True,
                 )
-            _detach_progress(_handler)
             break  # success
         except (torch.cuda.OutOfMemoryError, TypeError, RuntimeError) as exc:
-            _detach_progress(_handler)
             last_exc = exc
             torch.cuda.empty_cache()
             logger.debug("INT4 calibration attempt failed (seq_len=%d): %s", seq_len, exc)
@@ -627,20 +627,20 @@ def _quantize_int8(
         trust_remote_code=True,
     )
 
-    recipe = [
-        SmoothQuantModifier(smoothing_strength=0.8),
-        GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
-    ]
-
     import torch
     import torch.nn as nn
     num_linear = sum(
         1 for name, m in hf_model.named_modules()
         if isinstance(m, nn.Linear) and "lm_head" not in name
     )
+    recipe = [
+        SmoothQuantModifier(smoothing_strength=0.8),
+        GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
+    ]
+
     print(f"\n  Starting INT8 SmoothQuant calibration")
-    print(f"  ├─ {num_linear} Linear layers to quantize (looping through each)")
-    print(f"  ├─ {len(prompts)} calibration prompts per layer")
+    print(f"  ├─ {num_linear} Linear layers to quantize")
+    print(f"  ├─ {len(prompts)} calibration prompts")
     print(f"  ├─ Per layer: smooth activations → compute W8A8 scale factors → compress")
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.0 / 60))} min on T4\n")
 
@@ -650,9 +650,8 @@ def _quantize_int8(
         if seq_len < max_seq_len:
             print(f"  ↺  Retrying with max_seq_len={seq_len} to reduce GPU memory pressure...")
         samples = _make_calibration_loader(prompts, tokenizer, num_samples, seq_len)
-        _handler = _attach_progress(num_linear)
         try:
-            with _silence_llmcompressor():
+            with _calibration_progress(hf_model, num_linear), _silence_llmcompressor():
                 oneshot(
                     model=hf_model,
                     dataset=samples,
@@ -660,10 +659,8 @@ def _quantize_int8(
                     output_dir=str(output_dir),
                     save_compressed=True,
                 )
-            _detach_progress(_handler)
             break
         except (torch.cuda.OutOfMemoryError, TypeError, RuntimeError) as exc:
-            _detach_progress(_handler)
             last_exc = exc
             torch.cuda.empty_cache()
             logger.debug("INT8 calibration attempt failed (seq_len=%d): %s", seq_len, exc)
@@ -724,17 +721,13 @@ def _quantize_fp8(
         print(f"  ├─ Calibration-free — scale factors computed from weight statistics only")
         print(f"  └─ Estimated time: ~1 min\n")
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
-        _handler = _attach_progress(num_linear)
-        try:
-            with _silence_llmcompressor():
-                oneshot(
-                    model=hf_model,
-                    recipe=recipe,
-                    output_dir=str(output_dir),
-                    save_compressed=True,
-                )
-        finally:
-            _detach_progress(_handler)
+        with _calibration_progress(hf_model, num_linear), _silence_llmcompressor():
+            oneshot(
+                model=hf_model,
+                recipe=recipe,
+                output_dir=str(output_dir),
+                save_compressed=True,
+            )
     else:
         prompts = load_calibration_data(calibration_jsonl, num_samples)
         num_samples = _cap_samples(prompts, num_samples)
@@ -742,21 +735,17 @@ def _quantize_fp8(
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
         print(f"\n  Starting FP8 static calibration")
         print(f"  ├─ {num_linear} Linear layers to quantize")
-        print(f"  ├─ {len(prompts)} calibration prompts per layer")
+        print(f"  ├─ {len(prompts)} calibration prompts")
         print(f"  ├─ Per layer: propagate activations → compute FP8 scale factors → compress")
         print(f"  └─ Estimated time: ~{max(1, int(num_linear * 0.5 / 60))} min on H100\n")
-        _handler = _attach_progress(num_linear)
-        try:
-            with _silence_llmcompressor():
-                oneshot(
-                    model=hf_model,
-                    dataset=samples,
-                    recipe=recipe,
-                    output_dir=str(output_dir),
-                    save_compressed=True,
-                )
-        finally:
-            _detach_progress(_handler)
+        with _calibration_progress(hf_model, num_linear), _silence_llmcompressor():
+            oneshot(
+                model=hf_model,
+                dataset=samples,
+                recipe=recipe,
+                output_dir=str(output_dir),
+                save_compressed=True,
+            )
 
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  FP8 (%s) checkpoint saved to %s", scheme, output_dir)
