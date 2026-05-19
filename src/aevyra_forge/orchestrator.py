@@ -744,12 +744,15 @@ class Orchestrator:
         from aevyra_forge.agent import AgentDecision, AgentError
         from aevyra_forge.recipe import QuantRecipe
 
+        # Always calibrate from the original bf16 base model, not from a
+        # previously quantized checkpoint.  After int4_awq is kept, current_recipe
+        # .model points to the int4 checkpoint — using that as the calibration
+        # source for int8 causes CompressedLinear errors.
+        base_model = current_recipe.model
+
         # Hardware-gated methods — only offer what this GPU can run.
-        # Order: int8 before int4_awq so the safer method runs in the same
-        # process first; int4_awq (which mutates llmcompressor global state)
-        # runs in its own subprocess via quantize_subprocess anyway, but
-        # ordering provides belt-and-suspenders isolation.
-        space = quant_mod.search_space(current_recipe.hardware, current_recipe.model)
+        # Order: int8 before int4_awq so the safer method runs first.
+        space = quant_mod.search_space(current_recipe.hardware, base_model)
         _method_order = ["int8", "int4_awq", "fp8_e4m3_dynamic", "fp8_e4m3"]
         available_methods: list[str] = sorted(
             space.get("method", []),
@@ -774,16 +777,7 @@ class Orchestrator:
                 and e.agent_decision.mutation.get("layer") == "quant"
                 and not e.id.startswith("quant-fail-")  # calibration failures are retryable
             }
-            # Methods that have failed calibration at least once — don't retry
-            # indefinitely; one retry is enough to rule out transient errors.
-            failed_methods = {
-                e.agent_decision.mutation.get("changes", {}).get("method")
-                for e in history
-                if e.agent_decision
-                and e.agent_decision.mutation.get("layer") == "quant"
-                and e.id.startswith("quant-fail-")
-            }
-            remaining = [m for m in available_methods if m not in tried_methods and m not in failed_methods]
+            remaining = [m for m in available_methods if m not in tried_methods]
             if not remaining:
                 logger.info("forge │  L2 all available methods tried — exiting quant layer")
                 break
@@ -861,7 +855,7 @@ class Orchestrator:
                     from aevyra_forge.quantize import quantize_subprocess
 
                     checkpoint_path = quantize_subprocess(
-                        model=current_recipe.model,
+                        model=base_model,
                         target=target_quant,
                         calibration_jsonl=_Path(self.workload_path) if self.workload_path else None,
                         cache_dir=cache_dir,
