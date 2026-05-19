@@ -91,6 +91,12 @@ def main() -> None:
             help="Concurrent requests during benchmarking. T4/A10: 8–16, A100/H100: 32–64.",
         ),
         max_experiments: int = typer.Option(50, help="Max number of experiments"),
+        max_config_experiments: Optional[int] = typer.Option(
+            None, help="Max experiments for Layer 1 config tuning before escalating to quant"
+        ),
+        max_quant_experiments: Optional[int] = typer.Option(
+            None, help="Max experiments for Layer 2 quantization"
+        ),
         max_hours: float = typer.Option(12.0, help="Max wall-clock hours"),
         max_dollars: Optional[float] = typer.Option(None, help="Max LLM spend in USD"),
         accuracy_floor: float = typer.Option(0.99, help="Min acceptable accuracy (0-1)"),
@@ -140,6 +146,8 @@ def main() -> None:
             playbook_path=playbook,
             llm_provider=llm_provider,
             max_experiments=max_experiments,
+            max_config_experiments=max_config_experiments,
+            max_quant_experiments=max_quant_experiments,
             max_hours=max_hours,
             max_dollars=max_dollars,
             accuracy_floor=accuracy_floor,
@@ -344,6 +352,8 @@ def _run_tune(
     playbook_path: "Path | None",
     llm_provider: str,
     max_experiments: int,
+    max_config_experiments: "int | None",
+    max_quant_experiments: "int | None",
     max_hours: float,
     max_dollars: "float | None",
     accuracy_floor: float,
@@ -389,6 +399,12 @@ def _run_tune(
     if skip_kernel:
         skip_layers.append("kernel")
 
+    max_experiments_per_layer: dict = {}
+    if max_config_experiments is not None:
+        max_experiments_per_layer["config"] = max_config_experiments
+    if max_quant_experiments is not None:
+        max_experiments_per_layer["quant"] = max_quant_experiments
+
     forge_config = ForgeConfig(
         max_experiments=max_experiments,
         max_wall_clock_hours=max_hours,
@@ -397,6 +413,7 @@ def _run_tune(
         min_improvement_pct=min_improvement_pct,
         dry_run=dry_run,
         skip_layers=skip_layers,
+        max_experiments_per_layer=max_experiments_per_layer,
     )
 
     if dry_run:

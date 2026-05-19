@@ -72,10 +72,13 @@ class ForgeConfig:
     dry_run: bool = False
     vllm_startup_timeout_s: int = 600  # 10 min — first start includes weight download
     skip_layers: list[str] = None  # e.g. ["quant"] or ["quant", "kernel"]
+    max_experiments_per_layer: dict = None  # e.g. {"config": 3, "quant": 5}
 
     def __post_init__(self) -> None:
         if self.skip_layers is None:
             self.skip_layers = []
+        if self.max_experiments_per_layer is None:
+            self.max_experiments_per_layer = {}
 
 
 class Orchestrator:
@@ -921,12 +924,30 @@ class Orchestrator:
         if idx >= len(_layer_order) - 1:
             return current_layer  # already at kernel level
 
-        # Count recent experiments at current layer
-        recent = [
+        # Count all experiments at current layer
+        layer_exps = [
             e
             for e in history
             if e.agent_decision and e.agent_decision.mutation.get("layer") == current_layer
-        ][-self.cfg.convergence_window :]
+        ]
+        recent = layer_exps[-self.cfg.convergence_window :]
+
+        # Per-layer budget: escalate immediately if the cap is reached
+        layer_cap = self.cfg.max_experiments_per_layer.get(current_layer)
+        if layer_cap is not None and len(layer_exps) >= layer_cap:
+            next_layer = _layer_order[idx + 1]
+            while next_layer in self.cfg.skip_layers:
+                next_idx = _layer_order.index(next_layer) + 1
+                if next_idx >= len(_layer_order):
+                    return current_layer
+                next_layer = _layer_order[next_idx]
+            logger.info(
+                "Layer %s hit per-layer cap (%d experiments) — escalating to %s",
+                current_layer,
+                layer_cap,
+                next_layer,
+            )
+            return next_layer
 
         if len(recent) >= self.cfg.convergence_window and not any(e.kept for e in recent):
             next_layer = _layer_order[idx + 1]
