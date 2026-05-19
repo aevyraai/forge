@@ -388,8 +388,11 @@ class ForgeStore:
     """
 
     def __init__(self, root: str | Path = ".forge") -> None:
-        self.root = Path(root)
+        # Resolve to an absolute path immediately so that all mkdir / open
+        # calls use absolute paths even if the process cwd changes later.
+        self.root = Path(root).resolve()
         self.runs_dir = self.root / "runs"
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------
     # Run lifecycle
