@@ -388,9 +388,24 @@ class ForgeStore:
     """
 
     def __init__(self, root: str | Path = ".forge") -> None:
-        # Resolve to an absolute path immediately so that all mkdir / open
-        # calls use absolute paths even if the process cwd changes later.
-        self.root = Path(root).resolve()
+        import os as _os
+
+        root = Path(root)
+        if not root.is_absolute():
+            # os.getcwd() / Path.resolve() call the C getcwd() which fails on
+            # some FUSE / overlay filesystems (e.g. Colab) with ENOENT even
+            # though the kernel CWD is valid.  Read /proc/self/cwd instead —
+            # the kernel symlink always resolves correctly on Linux.
+            try:
+                cwd = Path(_os.getcwd())
+            except OSError:
+                try:
+                    cwd = Path(_os.readlink("/proc/self/cwd"))
+                except OSError:
+                    cwd = Path("/tmp")
+            root = cwd / root
+
+        self.root = root
         self.runs_dir = self.root / "runs"
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
