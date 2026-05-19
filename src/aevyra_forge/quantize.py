@@ -73,6 +73,7 @@ def _count_linear_from_config(model_id: str) -> int | None:
     """
     try:
         from transformers import AutoConfig  # type: ignore[import-untyped]
+
         cfg = AutoConfig.from_pretrained(model_id, trust_remote_code=True)  # nosec B615 — user-supplied model ID; revision pinning not applicable
     except Exception:
         return None
@@ -87,8 +88,8 @@ def _count_linear_from_config(model_id: str) -> int | None:
     # Plus a single lm_head which we skip (in the ignore list).
     # GQA models (num_key_value_heads < num_attention_heads) still have 4
     # separate projection matrices.
-    attn_projs = 4   # q, k, v, o
-    mlp_projs  = 3   # gate, up, down  (SwiGLU default; 2 for plain MLP)
+    attn_projs = 4  # q, k, v, o
+    mlp_projs = 3  # gate, up, down  (SwiGLU default; 2 for plain MLP)
     # Fall back to 2 if the config suggests a non-gated MLP
     if not getattr(cfg, "hidden_act", "silu") in ("silu", "gelu_fast", "gelu_pytorch_tanh"):
         mlp_projs = 2
@@ -127,7 +128,7 @@ def _calibration_progress(hf_model, num_layers: int):
     _hooks: list = []
 
     def _make_hook(name: str):
-        short = name.split(".")[-1]   # e.g. "k_proj"
+        short = name.split(".")[-1]  # e.g. "k_proj"
 
         def _hook(module, _input, _output):
             mid = id(module)
@@ -162,6 +163,7 @@ def _silence_llmcompressor():
     @contextlib.contextmanager
     def _ctx():
         import os
+
         with open(os.devnull, "w") as _null:
             with contextlib.redirect_stderr(_null):
                 yield
@@ -177,7 +179,9 @@ def _cap_samples(prompts: list[str], requested: int) -> int:
             "Calibration dataset has %d prompts but %d were requested — "
             "using all %d available samples. "
             "Add more prompts to your JSONL for better calibration.",
-            actual, requested, actual,
+            actual,
+            requested,
+            actual,
         )
     return min(requested, actual)
 
@@ -205,9 +209,11 @@ def _silence_llmcompressor():
 
     return _ctx()
 
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
 
 def quantize(
     model: str,
@@ -271,6 +277,7 @@ def quantize(
     except Exception:
         # Clean up partial output so the cache sentinel isn't written
         import shutil
+
         if checkpoint.exists():
             shutil.rmtree(checkpoint, ignore_errors=True)
         raise
@@ -290,6 +297,7 @@ def _quantize_worker(queue: "Any", kwargs: dict) -> None:
         queue.put(("ok", str(path)))
     except Exception as exc:
         import traceback
+
         queue.put(("err", f"{exc}\n{traceback.format_exc()}"))
 
 
@@ -420,12 +428,14 @@ def load_calibration_data(
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+
 def _model_hash(model: str) -> str:
     return hashlib.sha256(model.encode()).hexdigest()[:12]
 
 
 def _recipe_hash(target: "QuantRecipe") -> str:
     import dataclasses
+
     d = dataclasses.asdict(target)
     blob = json.dumps(d, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
@@ -558,9 +568,7 @@ def _make_calibration_loader(
         input_ids_list.append(enc["input_ids"])
         attention_mask_list.append(enc["attention_mask"])
 
-    return Dataset.from_dict(
-        {"input_ids": input_ids_list, "attention_mask": attention_mask_list}
-    )
+    return Dataset.from_dict({"input_ids": input_ids_list, "attention_mask": attention_mask_list})
 
 
 def _quantize_int4_awq(
@@ -612,8 +620,10 @@ def _quantize_int4_awq(
     # Exact count now that we have the model (config estimate may differ for custom archs)
     import torch
     import torch.nn as nn
+
     num_linear = sum(
-        1 for name, m in hf_model.named_modules()
+        1
+        for name, m in hf_model.named_modules()
         if isinstance(m, nn.Linear) and "lm_head" not in name
     )
 
@@ -663,11 +673,13 @@ def _quantize_int4_awq(
     # can start with a clean VRAM budget, and reset llmcompressor session state
     # so subsequent calibrations don't inherit CompressedLinear layer mappings.
     import gc
+
     del hf_model
     gc.collect()
     torch.cuda.empty_cache()
     try:
         from llmcompressor import active_session  # type: ignore[import-untyped]
+
         active_session().reset()
     except Exception:
         pass
@@ -710,8 +722,10 @@ def _quantize_int8(
 
     import torch
     import torch.nn as nn
+
     num_linear = sum(
-        1 for name, m in hf_model.named_modules()
+        1
+        for name, m in hf_model.named_modules()
         if isinstance(m, nn.Linear) and "lm_head" not in name
     )
     recipe = [
@@ -757,11 +771,13 @@ def _quantize_int8(
     logger.info("quant │  INT8 checkpoint saved to %s", output_dir)
 
     import gc
+
     del hf_model
     gc.collect()
     torch.cuda.empty_cache()
     try:
         from llmcompressor import active_session  # type: ignore[import-untyped]
+
         active_session().reset()
     except Exception:
         pass
@@ -803,8 +819,10 @@ def _quantize_fp8(
 
     scheme = "FP8_DYNAMIC" if dynamic else "FP8"
     import torch.nn as nn
+
     num_linear = sum(
-        1 for name, m in hf_model.named_modules()
+        1
+        for name, m in hf_model.named_modules()
         if isinstance(m, nn.Linear) and "lm_head" not in name
     )
 

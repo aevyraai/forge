@@ -29,6 +29,7 @@ from aevyra_forge.recipe import HardwareSpec, QuantRecipe, Recipe
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture
 def t4():
     return HardwareSpec(vendor="nvidia", gpu_type="T4", count=1, memory_gb_per_gpu=16)
@@ -57,6 +58,7 @@ def h100_recipe(h100):
 # ---------------------------------------------------------------------------
 # search_space
 # ---------------------------------------------------------------------------
+
 
 class TestSearchSpace:
     def test_t4_no_fp8(self, t4):
@@ -92,6 +94,7 @@ class TestSearchSpace:
 # baseline_quant
 # ---------------------------------------------------------------------------
 
+
 class TestBaselineQuant:
     def test_returns_bf16_on_t4(self, t4):
         bq = quant_mod.baseline_quant(t4, "Qwen/Qwen3-1.7B")
@@ -106,6 +109,7 @@ class TestBaselineQuant:
 # ---------------------------------------------------------------------------
 # mutate
 # ---------------------------------------------------------------------------
+
 
 class TestMutate:
     def test_int4_awq_on_t4(self, t4_recipe):
@@ -141,6 +145,7 @@ class TestMutate:
 # ---------------------------------------------------------------------------
 # estimated_quant_cost_s
 # ---------------------------------------------------------------------------
+
 
 class TestEstimatedQuantCost:
     def test_same_method_is_free(self, t4_recipe):
@@ -179,6 +184,7 @@ class TestEstimatedQuantCost:
 # would_use_pre_quantized
 # ---------------------------------------------------------------------------
 
+
 class TestWouldUsePreQuantized:
     def test_qwen3_8b_int4_awq_has_shortcut(self):
         target = QuantRecipe(method="int4_awq")
@@ -204,6 +210,7 @@ class TestWouldUsePreQuantized:
 # ---------------------------------------------------------------------------
 # quantize.py — cache logic and calibration data loading (no GPU)
 # ---------------------------------------------------------------------------
+
 
 class TestQuantizeCache:
     def test_checkpoint_path_is_deterministic(self, tmp_path):
@@ -237,9 +244,7 @@ class TestQuantizeCache:
         assert not _is_cached(cp)
 
     def test_is_cached_true_after_sentinel_written(self, tmp_path):
-        from aevyra_forge.quantize import (
-            _checkpoint_path, _is_cached, _write_sentinel
-        )
+        from aevyra_forge.quantize import _checkpoint_path, _is_cached, _write_sentinel
 
         target = QuantRecipe(method="int4_awq")
         cp = _checkpoint_path("model", target, tmp_path)
@@ -313,6 +318,7 @@ class TestLoadCalibrationData:
         monkeypatch.setattr(q_mod, "load_calibration_data", q_mod.load_calibration_data)
         # Patch the inner datasets import
         import sys
+
         fake_datasets = type(sys)("datasets")
         fake_datasets.load_dataset = fake_load_dataset
         monkeypatch.setitem(sys.modules, "datasets", fake_datasets)

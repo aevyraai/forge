@@ -334,8 +334,7 @@ def propose_quant_experiment(
 
     # Separate quant experiments from the full history so the prompt stays focused
     quant_exps = [
-        e for e in history
-        if e.agent_decision and e.agent_decision.mutation.get("layer") == "quant"
+        e for e in history if e.agent_decision and e.agent_decision.mutation.get("layer") == "quant"
     ]
     quant_lines: list[str] = []
     for exp in quant_exps:
@@ -344,7 +343,7 @@ def propose_quant_experiment(
         score_str = f"{exp.score:.1f}" if exp.score is not None else "n/a"
         status = exp.bench_result.status if exp.bench_result else "PENDING"
         kept = "KEPT" if exp.kept else "REVERTED"
-        rationale = (exp.agent_decision.rationale[:80] if exp.agent_decision else "")
+        rationale = exp.agent_decision.rationale[:80] if exp.agent_decision else ""
         line = f"  {method:20s}  score={score_str}  {status}  {kept}  rationale={rationale!r}"
         if exp.bench_result and exp.bench_result.error and status in ("CRASH", "FAIL"):
             line += f"  error={exp.bench_result.error.replace(chr(10), ' ')[:150]!r}"
@@ -352,9 +351,7 @@ def propose_quant_experiment(
     quant_history_text = "\n".join(quant_lines) if quant_lines else "  (none yet)"
 
     methods_text = "\n".join(f"  - {m}" for m in available_methods)
-    l1_best = (
-        f"score={l1_best_score:.1f}  throughput={l1_best_throughput:.1f} tok/s  (this is the bar to beat)"
-    )
+    l1_best = f"score={l1_best_score:.1f}  throughput={l1_best_throughput:.1f} tok/s  (this is the bar to beat)"
 
     prompt = _QUANT_AGENT_PROMPT.format(
         workload_summary=workload.summary(),

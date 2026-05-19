@@ -44,10 +44,20 @@ logger = logging.getLogger(__name__)
 # GPU types that support FP8 E4M3 natively (SM ≥ 8.9 or CDNA3)
 _FP8_CAPABLE_GPUS: set[str] = {
     # NVIDIA Hopper / Ada Lovelace
-    "H100", "H200", "H100 SXM5", "H100 NVL",
-    "RTX 4090", "RTX 4080", "RTX 4070", "RTX 4060", "L4", "L40", "L40S",
+    "H100",
+    "H200",
+    "H100 SXM5",
+    "H100 NVL",
+    "RTX 4090",
+    "RTX 4080",
+    "RTX 4070",
+    "RTX 4060",
+    "L4",
+    "L40",
+    "L40S",
     # AMD CDNA3
-    "MI300X", "MI300A",
+    "MI300X",
+    "MI300A",
 }
 
 # Calibration-free quant methods (no data collection step)
@@ -58,8 +68,16 @@ _T4_INT4_CALIB_S_PER_B = 90  # ~90s per 1B params on T4 for AWQ calibration
 
 # Typical model parameter counts by name fragment (B = billions)
 _MODEL_SIZE_HINTS: dict[str, float] = {
-    "1.5b": 1.5, "3b": 3.0, "4b": 4.0, "7b": 7.0, "8b": 8.0,
-    "13b": 13.0, "14b": 14.0, "32b": 32.0, "70b": 70.0, "72b": 72.0,
+    "1.5b": 1.5,
+    "3b": 3.0,
+    "4b": 4.0,
+    "7b": 7.0,
+    "8b": 8.0,
+    "13b": 13.0,
+    "14b": 14.0,
+    "32b": 32.0,
+    "70b": 70.0,
+    "72b": 72.0,
 }
 
 # HF Hub namespaces that publish quantized models
@@ -68,30 +86,37 @@ _PRE_QUANTIZED_NAMESPACES = ["neuralmagic", "RedHatAI", "Quant-Anything"]
 # Known pre-quantized model shortcuts: model_id_fragment → quant_method → hf_id
 _PRE_QUANTIZED_REGISTRY: dict[str, dict[str, str]] = {
     # Qwen3 — official AWQ (4B+) and RedHatAI W4A16 for all sizes
-    "Qwen/Qwen3-8B":   {"int4_awq": "Qwen/Qwen3-8B-AWQ"},
-    "Qwen/Qwen3-4B":   {"int4_awq": "Qwen/Qwen3-4B-AWQ"},
+    "Qwen/Qwen3-8B": {"int4_awq": "Qwen/Qwen3-8B-AWQ"},
+    "Qwen/Qwen3-4B": {"int4_awq": "Qwen/Qwen3-4B-AWQ"},
     "Qwen/Qwen3-1.7B": {"int4_awq": "RedHatAI/Qwen3-1.7B-quantized.w4a16"},
     "Qwen/Qwen3-0.6B": {"int4_awq": "RedHatAI/Qwen3-0.6B-quantized.w4a16"},
-    "Qwen/Qwen3-14B":  {"int4_awq": "RedHatAI/Qwen3-14B-quantized.w4a16"},
-    "Qwen/Qwen3-32B":  {"int4_awq": "RedHatAI/Qwen3-32B-quantized.w4a16"},
+    "Qwen/Qwen3-14B": {"int4_awq": "RedHatAI/Qwen3-14B-quantized.w4a16"},
+    "Qwen/Qwen3-32B": {"int4_awq": "RedHatAI/Qwen3-32B-quantized.w4a16"},
     # Qwen2.5 — official AWQ, works with vLLM 0.6+
-    "Qwen/Qwen2.5-0.5B":            {"int4_awq": "Qwen/Qwen2.5-0.5B-Instruct-AWQ"},
-    "Qwen/Qwen2.5-1.5B":            {"int4_awq": "Qwen/Qwen2.5-1.5B-Instruct-AWQ"},
-    "Qwen/Qwen2.5-1.5B-Instruct":   {"int4_awq": "Qwen/Qwen2.5-1.5B-Instruct-AWQ"},
-    "Qwen/Qwen2.5-7B-Instruct":     {"int4_awq": "Qwen/Qwen2.5-7B-Instruct-AWQ"},
-    "Qwen/Qwen2.5-14B-Instruct":    {"int4_awq": "Qwen/Qwen2.5-14B-Instruct-AWQ"},
-    "Qwen/Qwen2.5-32B-Instruct":    {"int4_awq": "Qwen/Qwen2.5-32B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-0.5B": {"int4_awq": "Qwen/Qwen2.5-0.5B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-1.5B": {"int4_awq": "Qwen/Qwen2.5-1.5B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-1.5B-Instruct": {"int4_awq": "Qwen/Qwen2.5-1.5B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-7B-Instruct": {"int4_awq": "Qwen/Qwen2.5-7B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-14B-Instruct": {"int4_awq": "Qwen/Qwen2.5-14B-Instruct-AWQ"},
+    "Qwen/Qwen2.5-32B-Instruct": {"int4_awq": "Qwen/Qwen2.5-32B-Instruct-AWQ"},
     # Llama 3.1
-    "meta-llama/Llama-3.1-8B-Instruct":  {"int4_awq": "neuralmagic/Meta-Llama-3.1-8B-Instruct-quantized.w4a16"},
-    "meta-llama/Llama-3.1-70B-Instruct": {"int4_awq": "neuralmagic/Meta-Llama-3.1-70B-Instruct-quantized.w4a16"},
+    "meta-llama/Llama-3.1-8B-Instruct": {
+        "int4_awq": "neuralmagic/Meta-Llama-3.1-8B-Instruct-quantized.w4a16"
+    },
+    "meta-llama/Llama-3.1-70B-Instruct": {
+        "int4_awq": "neuralmagic/Meta-Llama-3.1-70B-Instruct-quantized.w4a16"
+    },
     # Mistral
-    "mistralai/Mistral-7B-Instruct-v0.3": {"int4_awq": "neuralmagic/Mistral-7B-Instruct-v0.3-quantized.w4a16"},
+    "mistralai/Mistral-7B-Instruct-v0.3": {
+        "int4_awq": "neuralmagic/Mistral-7B-Instruct-v0.3-quantized.w4a16"
+    },
 }
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
 
 def search_space(hardware: HardwareSpec, model: str = "") -> dict[str, list[Any]]:
     """Return the set of legal quant choices for this hardware.
@@ -105,16 +130,14 @@ def search_space(hardware: HardwareSpec, model: str = "") -> dict[str, list[Any]
     methods: list[str] = ["int4_awq", "int8"]
 
     gpu = hardware.gpu_type.upper()
-    if any(fp8_gpu.upper() in gpu or gpu in fp8_gpu.upper()
-           for fp8_gpu in _FP8_CAPABLE_GPUS):
+    if any(fp8_gpu.upper() in gpu or gpu in fp8_gpu.upper() for fp8_gpu in _FP8_CAPABLE_GPUS):
         methods.append("fp8_e4m3")
         # FP8 dynamic is calibration-free — useful as a low-cost first step
         methods.append("fp8_e4m3_dynamic")
 
     kv_cache_options: list[str] = ["none"]
     if hardware.vendor == "amd" or any(
-        fp8_gpu.upper() in gpu or gpu in fp8_gpu.upper()
-        for fp8_gpu in _FP8_CAPABLE_GPUS
+        fp8_gpu.upper() in gpu or gpu in fp8_gpu.upper() for fp8_gpu in _FP8_CAPABLE_GPUS
     ):
         kv_cache_options.append("fp8")
     kv_cache_options.append("int8")
@@ -173,6 +196,7 @@ def mutate(recipe: Recipe, mutation: dict[str, Any]) -> Recipe:
     new_recipe.parent_id = recipe.id
     new_recipe.generation = recipe.generation + 1
     import uuid
+
     new_recipe.id = str(uuid.uuid4())[:8]
     return new_recipe
 

@@ -195,7 +195,9 @@ class Orchestrator:
 
         try:
             # Run baseline experiment
-            logger.info("forge ┌─ experiment 0/%d  [baseline]", self.cfg.effective_max_experiments())
+            logger.info(
+                "forge ┌─ experiment 0/%d  [baseline]", self.cfg.effective_max_experiments()
+            )
             baseline_exp = self._run_one(baseline_recipe, agent_decision=None)
             baseline_exp.kept = True
             run_handle.append(baseline_exp)
@@ -785,13 +787,19 @@ class Orchestrator:
             # Ask the agent which method to try
             logger.info("forge │  L2 asking agent (%d methods remaining)...", len(remaining))
             l1_best_exp = next(
-                (e for e in reversed(history) if e.kept and e.agent_decision
-                 and e.agent_decision.mutation.get("layer") == "config"),
+                (
+                    e
+                    for e in reversed(history)
+                    if e.kept
+                    and e.agent_decision
+                    and e.agent_decision.mutation.get("layer") == "config"
+                ),
                 history[0] if history else None,
             )
             l1_throughput = (
                 l1_best_exp.bench_result.throughput_tokens_per_sec
-                if l1_best_exp and l1_best_exp.bench_result else 0.0
+                if l1_best_exp and l1_best_exp.bench_result
+                else 0.0
             )
 
             try:
@@ -812,7 +820,9 @@ class Orchestrator:
                 _agent_retries += 1
                 logger.warning(
                     "forge │  L2 agent call failed (%d/%d): %s",
-                    _agent_retries, _MAX_AGENT_RETRIES, exc,
+                    _agent_retries,
+                    _MAX_AGENT_RETRIES,
+                    exc,
                 )
                 if _agent_retries >= _MAX_AGENT_RETRIES:
                     logger.warning("forge │  L2 agent failed too many times — exiting quant layer")
@@ -845,6 +855,7 @@ class Orchestrator:
                 self._stop_runner()
                 import gc as _gc
                 import torch as _torch
+
                 _gc.collect()
                 if _torch.cuda.is_available():
                     _torch.cuda.empty_cache()
@@ -863,13 +874,17 @@ class Orchestrator:
                     quant_model_id = str(checkpoint_path)
                     logger.info(
                         "forge │  L2 [%s] calibration done in %.0fs → %s",
-                        chosen_method, time.time() - t0, checkpoint_path,
+                        chosen_method,
+                        time.time() - t0,
+                        checkpoint_path,
                     )
                 except Exception as exc:
                     elapsed = time.time() - t0
                     logger.warning(
                         "forge │  L2 [%s] calibration failed after %.0fs: %s",
-                        chosen_method, elapsed, exc,
+                        chosen_method,
+                        elapsed,
+                        exc,
                     )
                     fail_exp = Experiment(
                         id=f"quant-fail-{chosen_method}-{len(history)}",
@@ -921,13 +936,17 @@ class Orchestrator:
                 best_score = exp.score
                 logger.info(
                     "forge │  L2 [%s] ✓ KEPT  score=%.1f  +%.1f%% over L1 best",
-                    chosen_method, exp.score, gain,
+                    chosen_method,
+                    exp.score,
+                    gain,
                 )
             else:
                 exp.kept = False
                 logger.info(
                     "forge │  L2 [%s] ✗ no improvement (score=%.1f vs best=%.1f)",
-                    chosen_method, exp.score or 0.0, best_score,
+                    chosen_method,
+                    exp.score or 0.0,
+                    best_score,
                 )
 
             run_handle.append(exp)
