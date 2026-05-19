@@ -211,35 +211,37 @@ def _detach_progress(handler: _QuantProgressHandler) -> None:
     print(handler.summary())
 
 
-def _silence_tqdm():
-    """Context manager: suppress llmcompressor's internal tqdm bars.
+def _cap_samples(prompts: list[str], requested: int) -> int:
+    """Return min(requested, len(prompts)) and warn if capped."""
+    actual = len(prompts)
+    if actual < requested:
+        logger.warning(
+            "Calibration dataset has %d prompts but %d were requested — "
+            "using all %d available samples. "
+            "Add more prompts to your JSONL for better calibration.",
+            actual, requested, actual,
+        )
+    return min(requested, actual)
 
-    llmcompressor writes its per-layer Propagating/Calibrating tqdm bars
-    directly to stderr, bypassing the logging system.  We patch tqdm.tqdm
-    and tqdm.auto.tqdm to disable=True for the duration of the oneshot call,
-    then restore the originals.
+
+def _silence_llmcompressor():
+    """Context manager: suppress all llmcompressor stderr output during oneshot.
+
+    llmcompressor's tqdm bars and log lines both go to stderr.  Patching
+    tqdm.tqdm after import has no effect because llmcompressor already
+    captured the reference via ``from tqdm.auto import tqdm``.  Redirecting
+    stderr to /dev/null is the only reliable cross-version approach.
+
+    Our own progress bar (tqdm on stdout) and print() calls are unaffected.
     """
     import contextlib
-    import tqdm
-    import tqdm.auto
+    import os
 
     @contextlib.contextmanager
     def _ctx():
-        _orig      = tqdm.tqdm
-        _orig_auto = tqdm.auto.tqdm
-
-        class _Disabled(tqdm.tqdm):
-            def __init__(self, *a, **kw):
-                kw["disable"] = True
-                super().__init__(*a, **kw)
-
-        tqdm.tqdm      = _Disabled
-        tqdm.auto.tqdm = _Disabled
-        try:
-            yield
-        finally:
-            tqdm.tqdm      = _orig
-            tqdm.auto.tqdm = _orig_auto
+        with open(os.devnull, "w") as _null:
+            with contextlib.redirect_stderr(_null):
+                yield
 
     return _ctx()
 
@@ -571,6 +573,7 @@ def _quantize_int4_awq(
         ) from exc
 
     prompts = load_calibration_data(calibration_jsonl, num_samples)
+    num_samples = _cap_samples(prompts, num_samples)
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
     # SparseAutoModelForCausalLM was removed in llmcompressor >= 0.4.
@@ -605,7 +608,7 @@ def _quantize_int4_awq(
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.5 / 60))} min on T4\n")
     _handler = _attach_progress(num_linear)
     try:
-        with _silence_tqdm():
+        with _silence_llmcompressor():
             oneshot(
                 model=hf_model,
                 dataset=samples,
@@ -645,6 +648,7 @@ def _quantize_int8(
         ) from exc
 
     prompts = load_calibration_data(calibration_jsonl, num_samples)
+    num_samples = _cap_samples(prompts, num_samples)
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
     hf_model = AutoModelForCausalLM.from_pretrained(
@@ -673,7 +677,7 @@ def _quantize_int8(
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.0 / 60))} min on T4\n")
     _handler = _attach_progress(num_linear)
     try:
-        with _silence_tqdm():
+        with _silence_llmcompressor():
             oneshot(
                 model=hf_model,
                 dataset=samples,
@@ -737,7 +741,7 @@ def _quantize_fp8(
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
         _handler = _attach_progress(num_linear)
         try:
-            with _silence_tqdm():
+            with _silence_llmcompressor():
                 oneshot(
                     model=hf_model,
                     recipe=recipe,
@@ -748,6 +752,7 @@ def _quantize_fp8(
             _detach_progress(_handler)
     else:
         prompts = load_calibration_data(calibration_jsonl, num_samples)
+        num_samples = _cap_samples(prompts, num_samples)
         samples = _make_calibration_loader(prompts, tokenizer, num_samples, max_seq_len)
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
         print(f"\n  Starting FP8 static calibration")
@@ -757,7 +762,7 @@ def _quantize_fp8(
         print(f"  └─ Estimated time: ~{max(1, int(num_linear * 0.5 / 60))} min on H100\n")
         _handler = _attach_progress(num_linear)
         try:
-            with _silence_tqdm():
+            with _silence_llmcompressor():
                 oneshot(
                     model=hf_model,
                     dataset=samples,
