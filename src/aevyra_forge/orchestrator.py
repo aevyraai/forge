@@ -190,6 +190,19 @@ class Orchestrator:
                 if self.cfg.layer_escalation:
                     current_layer = self._should_escalate(history, current_layer)
 
+                # ── Layer 2: quantization ────────────────────────────────────
+                if current_layer == "quant":
+                    current_recipe, best_score, history = self._run_quant_layer(
+                        current_recipe=current_recipe,
+                        best_score=best_score,
+                        run_handle=run_handle,
+                        history=history,
+                    )
+                    # Quant layer is a one-shot pass — move straight to kernel
+                    current_layer = "kernel"
+                    continue
+                # ─────────────────────────────────────────────────────────────
+
                 # Periodic re-exploration: reset to global best every N experiments
                 # so the agent can explore branches it couldn't reach from the
                 # current greedy path.
@@ -669,6 +682,187 @@ class Orchestrator:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _run_quant_layer(
+        self,
+        *,
+        current_recipe: "Recipe",
+        best_score: float,
+        run_handle: "ForgeRun",
+        history: "list[Experiment]",
+    ) -> "tuple[Recipe, float, list[Experiment]]":
+        """Run the full Layer 2 quantization pass.
+
+        Iterates the quant search space in priority order (INT4 → INT8 → FP8).
+        For each method:
+          1. Check for a pre-quantized HF Hub shortcut (0s calibration cost).
+          2. If no shortcut, estimate calibration cost vs remaining budget.
+          3. Call quantize() — which handles OOM / TypeError / retries internally.
+          4. Benchmark the quantized model with _run_one().
+          5. Keep if it beats the best L1 score, stop trying more methods.
+
+        Any failure at step 3 is caught, logged as a failed experiment, and
+        the next method is tried.  Users never see raw llmcompressor errors.
+
+        Returns the updated (current_recipe, best_score, history) tuple.
+        """
+        import time
+        from pathlib import Path as _Path
+
+        from aevyra_forge import quant as quant_mod
+        from aevyra_forge.recipe import QuantRecipe
+
+        space = quant_mod.search_space(current_recipe.hardware, current_recipe.model)
+        methods: list[str] = space.get("method", [])
+
+        # Priority: INT4 first (biggest bandwidth gain), then INT8, then FP8
+        priority = ["int4_awq", "fp8_e4m3", "fp8_e4m3_dynamic", "int8"]
+        ordered = [m for m in priority if m in methods] + [
+            m for m in methods if m not in priority
+        ]
+
+        logger.info(
+            "forge │  ── Layer 2: quantization  (%d methods to try: %s)",
+            len(ordered),
+            ", ".join(ordered),
+        )
+
+        for method in ordered:
+            if self._budget_exhausted(history):
+                logger.info("forge │  L2 budget exhausted — stopping quant search")
+                break
+
+            target_quant = QuantRecipe(method=method, kv_cache_quant="none")
+
+            # Fast path: pre-quantized checkpoint on HF Hub
+            pre_q = quant_mod.would_use_pre_quantized(current_recipe.model, target_quant)
+            if pre_q:
+                logger.info(
+                    "forge │  L2 [%s] pre-quantized shortcut: %s", method, pre_q
+                )
+                quant_model_id = pre_q
+                checkpoint_path = None
+            else:
+                # Estimate calibration cost
+                cost_s = quant_mod.estimated_quant_cost_s(current_recipe, target_quant)
+                logger.info(
+                    "forge │  L2 [%s] no shortcut — calibrating (~%.0fs)", method, cost_s
+                )
+
+                # Run calibration — quantize() handles all internal errors/retries
+                t0 = time.time()
+                cache_dir = _Path(".forge/quant_cache")
+                try:
+                    from aevyra_forge.quantize import quantize
+
+                    checkpoint_path = quantize(
+                        model=current_recipe.model,
+                        target=target_quant,
+                        calibration_jsonl=_Path(self.workload_path)
+                        if self.workload_path
+                        else None,
+                        cache_dir=cache_dir,
+                    )
+                    quant_model_id = str(checkpoint_path)
+                    logger.info(
+                        "forge │  L2 [%s] calibration done in %.0fs → %s",
+                        method,
+                        time.time() - t0,
+                        checkpoint_path,
+                    )
+                except Exception as exc:
+                    elapsed = time.time() - t0
+                    logger.warning(
+                        "forge │  L2 [%s] calibration failed after %.0fs: %s",
+                        method,
+                        elapsed,
+                        exc,
+                    )
+                    # Log as a failed experiment so the run history captures it
+                    from aevyra_forge.bench import BenchResult
+                    from aevyra_forge.agent import AgentDecision
+
+                    fail_exp = Experiment(
+                        id=f"quant-fail-{method}-{len(history)}",
+                        recipe=current_recipe,
+                        agent_decision=AgentDecision(
+                            rationale=f"Layer 2 calibration attempt: {method}",
+                            mutation={"layer": "quant", "changes": {"method": method}},
+                            raw_response="",
+                        ),
+                        bench_result=BenchResult(
+                            throughput_tokens_per_sec=0.0,
+                            p50_latency_ms=0.0,
+                            p99_latency_ms=0.0,
+                            ttft_ms=0.0,
+                            tpot_ms=0.0,
+                            peak_vram_mb=0,
+                            max_concurrent_seqs=0,
+                            accuracy_score=None,
+                            accuracy_delta_vs_baseline=None,
+                            recipe_id=current_recipe.id,
+                            workload_id=self.workload.metadata.get("id", "default"),
+                            bench_duration_s=elapsed,
+                            status="CRASH",
+                            error=str(exc),
+                        ),
+                        score=0.0,
+                        kept=False,
+                    )
+                    run_handle.append(fail_exp)
+                    history = run_handle.history()
+                    continue  # try next method
+
+            # Build a quantized recipe and benchmark it
+            import copy
+            import uuid
+
+            quant_recipe = copy.deepcopy(current_recipe)
+            quant_recipe.model = quant_model_id
+            quant_recipe.quant = target_quant
+            quant_recipe.parent_id = current_recipe.id
+            quant_recipe.generation = current_recipe.generation + 1
+            quant_recipe.id = str(uuid.uuid4())[:8]
+
+            from aevyra_forge.agent import AgentDecision
+
+            decision = AgentDecision(
+                rationale=f"Layer 2: benchmarking {method} quantized model",
+                mutation={"layer": "quant", "changes": {"method": method}},
+                raw_response="",
+            )
+
+            exp = self._run_one(quant_recipe, agent_decision=decision)
+
+            improvement_threshold = best_score * (1 + self.cfg.min_improvement_pct / 100)
+            if exp.score is not None and exp.score > improvement_threshold:
+                exp.kept = True
+                gain = 100 * (exp.score - best_score) / max(best_score, 1e-9)
+                current_recipe = quant_recipe
+                best_score = exp.score
+                logger.info(
+                    "forge │  L2 [%s] ✓ KEPT  score=%.1f  +%.1f%% over L1 best",
+                    method,
+                    exp.score,
+                    gain,
+                )
+            else:
+                exp.kept = False
+                logger.info(
+                    "forge │  L2 [%s] ✗ no improvement (score=%.1f vs best=%.1f)",
+                    method,
+                    exp.score or 0.0,
+                    best_score,
+                )
+
+            run_handle.append(exp)
+            history = run_handle.history()
+            self._print_table(history)
+
+            if exp.kept:
+                break  # don't try lower-quality methods once one works
+
+        return current_recipe, best_score, history
 
     def _should_escalate(self, history: list[Experiment], current_layer: str) -> str:
         """Return the layer to use for the next experiment.
