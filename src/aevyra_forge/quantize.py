@@ -47,6 +47,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -54,6 +55,142 @@ if TYPE_CHECKING:
     from aevyra_forge.recipe import QuantRecipe
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Calibration progress tracker
+# ---------------------------------------------------------------------------
+
+class _QuantProgressHandler(logging.Handler):
+    """Intercepts llmcompressor per-layer logs and drives a tqdm progress bar.
+
+    Replaces the noisy per-layer flood with:
+      Quantizing  [████████████████----]  32/40 layers  |  layer 0.31 err=2.1  ETA 0:01:12
+
+    Also accumulates per-layer metrics so we can print a summary table at the
+    end: total time, min/max/avg quantization error, peak GPU usage.
+    """
+
+    # Patterns from llmcompressor log lines
+    _RE_LAYER = re.compile(r"Quantizing\s+([\w./]+)\s+using")
+    _RE_TIME   = re.compile(r"time\s+([\d.]+)s")
+    _RE_ERROR  = re.compile(r"error\s+([\d.]+)")
+    _RE_GPU    = re.compile(r"usage:\s*([\d.]+)%")
+    _RE_SIZE   = re.compile(r"Compressed module size:\s*([\d.]+)\s*MB")
+
+    def __init__(self, num_layers: int):
+        super().__init__()
+        try:
+            from tqdm.auto import tqdm  # type: ignore[import-untyped]
+            self._bar = tqdm(
+                total=num_layers,
+                desc="  Calibrating",
+                unit="layer",
+                dynamic_ncols=True,
+                bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} layers [{elapsed}<{remaining}]",
+            )
+        except ImportError:
+            self._bar = None
+
+        self._errors: list[float] = []
+        self._times:  list[float] = []
+        self._gpu_pct: list[float] = []
+        self._total_mb: float = 0.0
+        self._current_layer: str = ""
+        self._pending_time:  float | None = None
+        self._pending_error: float | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+
+        m = self._RE_LAYER.search(msg)
+        if m:
+            self._flush_pending()
+            self._current_layer = m.group(1)
+            return
+
+        m = self._RE_TIME.search(msg)
+        if m:
+            self._pending_time = float(m.group(1))
+
+        m = self._RE_ERROR.search(msg)
+        if m:
+            self._pending_error = float(m.group(1))
+
+        m = self._RE_GPU.search(msg)
+        if m:
+            self._gpu_pct.append(float(m.group(1)))
+
+        m = self._RE_SIZE.search(msg)
+        if m:
+            self._total_mb += float(m.group(1))
+            self._flush_pending()
+
+    def _flush_pending(self) -> None:
+        if self._pending_time is None:
+            return
+        t = self._pending_time
+        e = self._pending_error or 0.0
+        self._times.append(t)
+        self._errors.append(e)
+        if self._bar is not None:
+            self._bar.set_postfix_str(
+                f"layer {self._current_layer.split('.')[-1]}  err={e:.2f}  {t:.1f}s"
+            )
+            self._bar.update(1)
+        self._pending_time = None
+        self._pending_error = None
+
+    def close(self) -> None:
+        self._flush_pending()
+        if self._bar is not None:
+            self._bar.close()
+        super().close()
+
+    def summary(self) -> str:
+        """Return a one-paragraph calibration summary."""
+        if not self._errors:
+            return "No calibration metrics captured."
+        n = len(self._errors)
+        total_s = sum(self._times)
+        avg_err = sum(self._errors) / n
+        max_err = max(self._errors)
+        gpu_str = (
+            f"{max(self._gpu_pct):.1f}% peak" if self._gpu_pct else "n/a"
+        )
+        size_str = (
+            f"{self._total_mb / 1024:.2f} GB" if self._total_mb >= 1024
+            else f"{self._total_mb:.0f} MB"
+        )
+        return (
+            f"  Calibration complete: {n} layers in {total_s:.0f}s  |  "
+            f"avg quantization error {avg_err:.2f}  max {max_err:.2f}  |  "
+            f"GPU {gpu_str}  |  compressed size {size_str}"
+        )
+
+
+def _attach_progress(num_layers: int) -> _QuantProgressHandler:
+    """Silence llmcompressor's verbose loggers and attach the progress handler."""
+    handler = _QuantProgressHandler(num_layers)
+    handler.setLevel(logging.DEBUG)
+    for name in ("llmcompressor", "compressed_tensors", "sparseml"):
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.DEBUG)
+        # Remove existing handlers so they don't double-print
+        lg.handlers = []
+        lg.addHandler(handler)
+        lg.propagate = False
+    return handler
+
+
+def _detach_progress(handler: _QuantProgressHandler) -> None:
+    """Restore normal propagation and print the summary line."""
+    handler.close()
+    for name in ("llmcompressor", "compressed_tensors", "sparseml"):
+        lg = logging.getLogger(name)
+        lg.handlers = []
+        lg.propagate = True
+    print(handler.summary())
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -404,13 +541,29 @@ def _quantize_int4_awq(
         ignore=["lm_head"],
     )
 
-    oneshot(
-        model=hf_model,
-        dataset=samples,
-        recipe=recipe,
-        output_dir=str(output_dir),
-        save_compressed=True,
+    # Count Linear layers to size the progress bar (excludes lm_head)
+    import torch.nn as nn
+    num_linear = sum(
+        1 for name, m in hf_model.named_modules()
+        if isinstance(m, nn.Linear) and "lm_head" not in name
     )
+    print(f"\n  Starting INT4 AWQ calibration")
+    print(f"  ├─ {num_linear} Linear layers to quantize (looping through each)")
+    print(f"  ├─ {len(prompts)} calibration prompts per layer")
+    print(f"  ├─ Per layer: propagate activations → compute W4A16 scale factors → compress")
+    print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.5 / 60))} min on T4\n")
+    _handler = _attach_progress(num_linear)
+    try:
+        oneshot(
+            model=hf_model,
+            dataset=samples,
+            recipe=recipe,
+            output_dir=str(output_dir),
+            save_compressed=True,
+        )
+    finally:
+        _detach_progress(_handler)
+
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  INT4 AWQ checkpoint saved to %s", output_dir)
 
@@ -456,13 +609,28 @@ def _quantize_int8(
         GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
     ]
 
-    oneshot(
-        model=hf_model,
-        dataset=samples,
-        recipe=recipe,
-        output_dir=str(output_dir),
-        save_compressed=True,
+    import torch.nn as nn
+    num_linear = sum(
+        1 for name, m in hf_model.named_modules()
+        if isinstance(m, nn.Linear) and "lm_head" not in name
     )
+    print(f"\n  Starting INT8 SmoothQuant calibration")
+    print(f"  ├─ {num_linear} Linear layers to quantize (looping through each)")
+    print(f"  ├─ {len(prompts)} calibration prompts per layer")
+    print(f"  ├─ Per layer: smooth activations → compute W8A8 scale factors → compress")
+    print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.0 / 60))} min on T4\n")
+    _handler = _attach_progress(num_linear)
+    try:
+        oneshot(
+            model=hf_model,
+            dataset=samples,
+            recipe=recipe,
+            output_dir=str(output_dir),
+            save_compressed=True,
+        )
+    finally:
+        _detach_progress(_handler)
+
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  INT8 checkpoint saved to %s", output_dir)
 
@@ -502,26 +670,48 @@ def _quantize_fp8(
     )
 
     scheme = "FP8_DYNAMIC" if dynamic else "FP8"
+    import torch.nn as nn
+    num_linear = sum(
+        1 for name, m in hf_model.named_modules()
+        if isinstance(m, nn.Linear) and "lm_head" not in name
+    )
 
     if dynamic:
+        print(f"\n  Starting FP8 dynamic quantization")
+        print(f"  ├─ {num_linear} Linear layers to quantize (looping through each)")
+        print(f"  ├─ Calibration-free — scale factors computed from weight statistics only")
+        print(f"  └─ Estimated time: ~1 min\n")
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
-        oneshot(
-            model=hf_model,
-            recipe=recipe,
-            output_dir=str(output_dir),
-            save_compressed=True,
-        )
+        _handler = _attach_progress(num_linear)
+        try:
+            oneshot(
+                model=hf_model,
+                recipe=recipe,
+                output_dir=str(output_dir),
+                save_compressed=True,
+            )
+        finally:
+            _detach_progress(_handler)
     else:
         prompts = load_calibration_data(calibration_jsonl, num_samples)
         samples = _make_calibration_loader(prompts, tokenizer, num_samples, max_seq_len)
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
-        oneshot(
-            model=hf_model,
-            dataset=samples,
-            recipe=recipe,
-            output_dir=str(output_dir),
-            save_compressed=True,
-        )
+        print(f"\n  Starting FP8 static calibration")
+        print(f"  ├─ {num_linear} Linear layers to quantize (looping through each)")
+        print(f"  ├─ {len(prompts)} calibration prompts per layer")
+        print(f"  ├─ Per layer: propagate activations → compute FP8 scale factors → compress")
+        print(f"  └─ Estimated time: ~{max(1, int(num_linear * 0.5 / 60))} min on H100\n")
+        _handler = _attach_progress(num_linear)
+        try:
+            oneshot(
+                model=hf_model,
+                dataset=samples,
+                recipe=recipe,
+                output_dir=str(output_dir),
+                save_compressed=True,
+            )
+        finally:
+            _detach_progress(_handler)
 
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  FP8 (%s) checkpoint saved to %s", scheme, output_dir)
