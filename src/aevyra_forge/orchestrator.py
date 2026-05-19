@@ -80,6 +80,24 @@ class ForgeConfig:
         if self.max_experiments_per_layer is None:
             self.max_experiments_per_layer = {}
 
+    def effective_max_experiments(self) -> int:
+        """Display-friendly budget cap.
+
+        If per-layer caps are set, the effective total is 1 (baseline) plus
+        the sum of all per-layer caps for non-skipped layers — capped at
+        ``max_experiments``.  Falls back to ``max_experiments`` when no
+        per-layer caps are configured.
+        """
+        if not self.max_experiments_per_layer:
+            return self.max_experiments
+        layers = ["config", "quant", "kernel"]
+        total = 1  # baseline always runs
+        for layer in layers:
+            if layer not in self.skip_layers:
+                cap = self.max_experiments_per_layer.get(layer)
+                total += cap if cap is not None else self.max_experiments
+        return min(total, self.max_experiments)
+
 
 class Orchestrator:
     """The autotune loop. Construct, call ``.run()``, get back the best recipe + history."""
@@ -177,7 +195,7 @@ class Orchestrator:
 
         try:
             # Run baseline experiment
-            logger.info("forge ┌─ experiment 0/%d  [baseline]", self.cfg.max_experiments)
+            logger.info("forge ┌─ experiment 0/%d  [baseline]", self.cfg.effective_max_experiments())
             baseline_exp = self._run_one(baseline_recipe, agent_decision=None)
             baseline_exp.kept = True
             run_handle.append(baseline_exp)
@@ -235,7 +253,7 @@ class Orchestrator:
                 logger.info(
                     "forge │  experiment %d/%d — asking agent...",
                     exp_n,
-                    self.cfg.max_experiments,
+                    self.cfg.effective_max_experiments(),
                 )
                 _tokens_before = getattr(self.llm, "tokens_used", 0)
                 try:
@@ -262,7 +280,7 @@ class Orchestrator:
                 logger.info(
                     "forge ┌─ experiment %d/%d",
                     exp_n,
-                    self.cfg.max_experiments,
+                    self.cfg.effective_max_experiments(),
                 )
                 logger.info("forge │  rationale : %s", decision.rationale)
                 logger.info("forge │  mutation  : %s", decision.mutation.get("changes", {}))
@@ -466,7 +484,7 @@ class Orchestrator:
                 logger.info(
                     "forge │  experiment %d/%d — asking agent...",
                     exp_n,
-                    self.cfg.max_experiments,
+                    self.cfg.effective_max_experiments(),
                 )
 
                 try:
