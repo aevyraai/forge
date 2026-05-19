@@ -605,13 +605,14 @@ def _quantize_int4_awq(
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.5 / 60))} min on T4\n")
     _handler = _attach_progress(num_linear)
     try:
-        oneshot(
-            model=hf_model,
-            dataset=samples,
-            recipe=recipe,
-            output_dir=str(output_dir),
-            save_compressed=True,
-        )
+        with _silence_tqdm():
+            oneshot(
+                model=hf_model,
+                dataset=samples,
+                recipe=recipe,
+                output_dir=str(output_dir),
+                save_compressed=True,
+            )
     finally:
         _detach_progress(_handler)
 
@@ -672,13 +673,14 @@ def _quantize_int8(
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.0 / 60))} min on T4\n")
     _handler = _attach_progress(num_linear)
     try:
-        oneshot(
-            model=hf_model,
-            dataset=samples,
-            recipe=recipe,
-            output_dir=str(output_dir),
-            save_compressed=True,
-        )
+        with _silence_tqdm():
+            oneshot(
+                model=hf_model,
+                dataset=samples,
+                recipe=recipe,
+                output_dir=str(output_dir),
+                save_compressed=True,
+            )
     finally:
         _detach_progress(_handler)
 
@@ -735,12 +737,13 @@ def _quantize_fp8(
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
         _handler = _attach_progress(num_linear)
         try:
-            oneshot(
-                model=hf_model,
-                recipe=recipe,
-                output_dir=str(output_dir),
-                save_compressed=True,
-            )
+            with _silence_tqdm():
+                oneshot(
+                    model=hf_model,
+                    recipe=recipe,
+                    output_dir=str(output_dir),
+                    save_compressed=True,
+                )
         finally:
             _detach_progress(_handler)
     else:
@@ -754,13 +757,14 @@ def _quantize_fp8(
         print(f"  └─ Estimated time: ~{max(1, int(num_linear * 0.5 / 60))} min on H100\n")
         _handler = _attach_progress(num_linear)
         try:
-            oneshot(
-                model=hf_model,
-                dataset=samples,
-                recipe=recipe,
-                output_dir=str(output_dir),
-                save_compressed=True,
-            )
+            with _silence_tqdm():
+                oneshot(
+                    model=hf_model,
+                    dataset=samples,
+                    recipe=recipe,
+                    output_dir=str(output_dir),
+                    save_compressed=True,
+                )
         finally:
             _detach_progress(_handler)
 
