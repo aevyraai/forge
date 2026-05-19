@@ -230,7 +230,7 @@ def _setup_logging(verbose: bool) -> None:
     # httpcore/httpx log every TCP probe during vLLM startup polling — at
     # DEBUG level that's dozens of "Connection refused" lines before vLLM
     # is ready. Keep them quiet unless the user explicitly sets the env var.
-    for _noisy in ("httpcore", "httpx", "urllib3", "asyncio"):
+    for _noisy in ("httpcore", "httpx", "urllib3", "asyncio", "openai"):
         logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 

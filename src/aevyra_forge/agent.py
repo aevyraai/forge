@@ -104,6 +104,9 @@ You are the decision agent for Forge — an autonomous LLM serving autotuner.
 {search_space_text}
 
 # Playbook
+IMPORTANT: The "Search space" table above lists the ONLY legal values for this
+run. The ranges mentioned in the playbook below are general guidelines — where
+they conflict with the search space table, the search space table wins.
 {playbook_text}
 
 # Your task
@@ -122,7 +125,7 @@ and no other commentary:
 
 Constraints:
 - ``changes`` must reference fields legal at the chosen layer.
-- Values must be inside the playbook's stated ranges.
+- Values must be inside the "Search space" table above — not the playbook's general ranges.
 - Do not retry a (field, value) pair that already appeared in a CRASH or FAIL experiment.
 - Memory relationships (CRITICAL — read before touching memory knobs):
     * KV cache budget = gpu_memory_utilization × total_vram − model_weights
