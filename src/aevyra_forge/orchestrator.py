@@ -136,7 +136,7 @@ class Orchestrator:
         self._run_start = time.time()
         self._runner = None
         self._runner_args: list[str] = []
-        current_layer = "config"
+        current_layer = self._first_layer()
 
         # Create a new numbered run directory via ForgeStore, or use a bare
         # ForgeRun passed directly (backward compat).
@@ -445,7 +445,7 @@ class Orchestrator:
         self._runner_args = []
         current_recipe = best_exp.recipe
         best_score = best_exp.score or 0.0
-        current_layer = "config"
+        current_layer = self._first_layer()
 
         logger.info(
             "forge │  resuming run %s — %d experiments, best=%.1f tok/s",
@@ -883,6 +883,13 @@ class Orchestrator:
             self._print_table(history)
 
         return current_recipe, best_score, history
+
+    def _first_layer(self) -> str:
+        """Return the first non-skipped layer (respects --skip-config)."""
+        for layer in ["config", "quant", "kernel"]:
+            if layer not in self.cfg.skip_layers:
+                return layer
+        return "config"  # fallback — orchestrator will terminate immediately
 
     def _should_escalate(self, history: list[Experiment], current_layer: str) -> str:
         """Return the layer to use for the next experiment.
