@@ -255,7 +255,7 @@ def quantize(
     calibration_jsonl: Path | None,
     cache_dir: Path,
     num_samples: int = 512,
-    max_seq_len: int = 2048,
+    max_seq_len: int = 512,
     num_gpus: int | None = None,
 ) -> Path:
     """Quantize *model* to *target* and return the local checkpoint path.
@@ -589,13 +589,14 @@ def _quantize_int4_awq(
 
     # W4A16: 4-bit weights, 16-bit activations — compatible with vLLM's
     # AWQ kernel on any GPU (no SM requirement beyond baseline CUDA support).
-    # sequential_targets="Linear" forces one Linear layer at a time through
-    # the calibration pipeline, avoiding OOM on memory-constrained GPUs (T4).
+    # Note: sequential_targets="Linear" causes a TypeError on GQA models
+    # (Qwen2.5, Llama 3) because the graph tracer gets confused by None
+    # outputs from k/v projections with fewer heads than q. We control
+    # memory instead by keeping max_seq_len short (see caller).
     recipe = GPTQModifier(
         targets="Linear",
         scheme="W4A16",
         ignore=["lm_head"],
-        sequential_targets="Linear",
     )
 
     # Count Linear layers to size the progress bar (excludes lm_head)
@@ -665,7 +666,7 @@ def _quantize_int8(
 
     recipe = [
         SmoothQuantModifier(smoothing_strength=0.8),
-        GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"], sequential_targets="Linear"),
+        GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
     ]
 
     import torch.nn as nn
