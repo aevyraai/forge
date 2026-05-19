@@ -16,8 +16,6 @@ call is mocked out.
 from __future__ import annotations
 
 import json
-import textwrap
-from pathlib import Path
 
 import pytest
 
@@ -214,7 +212,7 @@ class TestWouldUsePreQuantized:
 
 class TestQuantizeCache:
     def test_checkpoint_path_is_deterministic(self, tmp_path):
-        from aevyra_forge.quantize import _checkpoint_path, _model_hash, _recipe_hash
+        from aevyra_forge.quantize import _checkpoint_path
 
         target = QuantRecipe(method="int4_awq", kv_cache_quant="none")
         p1 = _checkpoint_path("Qwen/Qwen3-1.7B", target, tmp_path)
@@ -304,8 +302,6 @@ class TestLoadCalibrationData:
 
     def test_none_path_tries_fallback_dataset(self, monkeypatch):
         from aevyra_forge import quantize as q_mod
-
-        loaded: list[str] = []
 
         class FakeDataset:
             def __iter__(self):

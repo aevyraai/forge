@@ -743,7 +743,7 @@ class Orchestrator:
         from pathlib import Path as _Path
 
         from aevyra_forge import quant as quant_mod
-        from aevyra_forge.agent import AgentDecision, AgentError
+        from aevyra_forge.agent import AgentError
         from aevyra_forge.recipe import QuantRecipe
 
         # Always calibrate from the original bf16 base model, not from a

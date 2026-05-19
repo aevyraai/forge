@@ -44,11 +44,14 @@ fp8_e4m3_dynamic  W8A8 FP8 dynamic (calibration-free) — H100+ only
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
+import sys
+import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from aevyra_forge.recipe import QuantRecipe
@@ -59,10 +62,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Calibration progress — PyTorch forward hooks, no log parsing
 # ---------------------------------------------------------------------------
-
-import contextlib
-import sys
-import threading
 
 
 def _count_linear_from_config(model_id: str) -> int | None:
@@ -91,7 +90,7 @@ def _count_linear_from_config(model_id: str) -> int | None:
     attn_projs = 4  # q, k, v, o
     mlp_projs = 3  # gate, up, down  (SwiGLU default; 2 for plain MLP)
     # Fall back to 2 if the config suggests a non-gated MLP
-    if not getattr(cfg, "hidden_act", "silu") in ("silu", "gelu_fast", "gelu_pytorch_tanh"):
+    if getattr(cfg, "hidden_act", "silu") not in ("silu", "gelu_fast", "gelu_pytorch_tanh"):
         mlp_projs = 2
     return n * (attn_projs + mlp_projs)
 
@@ -186,30 +185,6 @@ def _cap_samples(prompts: list[str], requested: int) -> int:
     return min(requested, actual)
 
 
-def _silence_llmcompressor():
-    """Context manager: suppress llmcompressor's raw stderr output during oneshot.
-
-    ``_attach_progress`` already routes all llmcompressor log records to our
-    ``_QuantProgressHandler`` with ``propagate=False``, so they never reach
-    any console handler.  This context manager only needs to silence the raw
-    stderr writes that llmcompressor makes directly (e.g. its own tqdm bars)
-    without going through Python's logging system.
-
-    We do NOT use ``logging.disable()`` here — that would also block records
-    from reaching our own handler, breaking the layer progress bar.
-    """
-    import contextlib
-    import os
-
-    @contextlib.contextmanager
-    def _ctx():
-        with open(os.devnull, "w") as _null:
-            with contextlib.redirect_stderr(_null):
-                yield
-
-    return _ctx()
-
-
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -287,7 +262,7 @@ def quantize(
     return checkpoint
 
 
-def _quantize_worker(queue: "Any", kwargs: dict) -> None:
+def _quantize_worker(queue: Any, kwargs: dict) -> None:
     """Top-level worker for quantize_subprocess.
 
     Must be a module-level function so multiprocessing spawn can pickle it.
@@ -629,10 +604,10 @@ def _quantize_int4_awq(
 
     recipe = GPTQModifier(targets="Linear", scheme="W4A16", ignore=["lm_head"])
 
-    print(f"\n  Starting INT4 AWQ calibration")
+    print("\n  Starting INT4 AWQ calibration")
     print(f"  ├─ {num_linear} Linear layers to quantize")
     print(f"  ├─ {len(prompts)} calibration prompts")
-    print(f"  ├─ Per layer: propagate activations → compute W4A16 scale factors → compress")
+    print("  ├─ Per layer: propagate activations → compute W4A16 scale factors → compress")
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.5 / 60))} min on T4\n")
 
     seq_len_schedule = [max_seq_len, 256, 128]
@@ -733,10 +708,10 @@ def _quantize_int8(
         GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
     ]
 
-    print(f"\n  Starting INT8 SmoothQuant calibration")
+    print("\n  Starting INT8 SmoothQuant calibration")
     print(f"  ├─ {num_linear} Linear layers to quantize")
     print(f"  ├─ {len(prompts)} calibration prompts")
-    print(f"  ├─ Per layer: smooth activations → compute W8A8 scale factors → compress")
+    print("  ├─ Per layer: smooth activations → compute W8A8 scale factors → compress")
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.0 / 60))} min on T4\n")
 
     seq_len_schedule = [max_seq_len, 256, 128]
@@ -827,10 +802,10 @@ def _quantize_fp8(
     )
 
     if dynamic:
-        print(f"\n  Starting FP8 dynamic quantization")
+        print("\n  Starting FP8 dynamic quantization")
         print(f"  ├─ {num_linear} Linear layers to quantize")
-        print(f"  ├─ Calibration-free — scale factors computed from weight statistics only")
-        print(f"  └─ Estimated time: ~1 min\n")
+        print("  ├─ Calibration-free — scale factors computed from weight statistics only")
+        print("  └─ Estimated time: ~1 min\n")
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
         with _calibration_progress(hf_model, num_linear), _silence_llmcompressor():
             oneshot(
@@ -844,10 +819,10 @@ def _quantize_fp8(
         num_samples = _cap_samples(prompts, num_samples)
         samples = _make_calibration_loader(prompts, tokenizer, num_samples, max_seq_len)
         recipe = QuantizationModifier(targets="Linear", scheme=scheme, ignore=["lm_head"])
-        print(f"\n  Starting FP8 static calibration")
+        print("\n  Starting FP8 static calibration")
         print(f"  ├─ {num_linear} Linear layers to quantize")
         print(f"  ├─ {len(prompts)} calibration prompts")
-        print(f"  ├─ Per layer: propagate activations → compute FP8 scale factors → compress")
+        print("  ├─ Per layer: propagate activations → compute FP8 scale factors → compress")
         print(f"  └─ Estimated time: ~{max(1, int(num_linear * 0.5 / 60))} min on H100\n")
         with _calibration_progress(hf_model, num_linear), _silence_llmcompressor():
             oneshot(
