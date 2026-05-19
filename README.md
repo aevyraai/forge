@@ -81,6 +81,13 @@ pip install vllm                       # NVIDIA
 pip install vllm --extra-index-url ... # AMD ROCm — follow vLLM's ROCm guide
 ```
 
+> **Colab / pre-installed environments** — uninstall `torchvision` before
+> installing vLLM to avoid an MKL conflict that crashes the vLLM subprocess:
+> ```bash
+> pip uninstall -y torchvision
+> pip install "vllm==0.19.0"   # last release with CUDA 12 support
+> ```
+
 | Provider | Extra | Env var |
 |---|---|---|
 | **Anthropic** | _(included)_ | `ANTHROPIC_API_KEY` |
