@@ -280,6 +280,69 @@ def quantize(
     return checkpoint
 
 
+def _quantize_worker(queue: "Any", kwargs: dict) -> None:
+    """Top-level worker for quantize_subprocess.
+
+    Must be a module-level function so multiprocessing spawn can pickle it.
+    """
+    try:
+        path = quantize(**kwargs)
+        queue.put(("ok", str(path)))
+    except Exception as exc:
+        import traceback
+        queue.put(("err", f"{exc}\n{traceback.format_exc()}"))
+
+
+def quantize_subprocess(
+    model: str,
+    target: "QuantRecipe",
+    calibration_jsonl: "Path | None",
+    cache_dir: "Path",
+    num_samples: int = 512,
+    max_seq_len: int = 512,
+    num_gpus: "int | None" = None,
+) -> "Path":
+    """Run :func:`quantize` in a fresh spawned subprocess.
+
+    Each calibration method (int4_awq, int8, fp8) mutates llmcompressor's
+    global session state — registering custom layer classes like
+    ``CompressedLinear`` that persist for the lifetime of the Python process.
+    If a second method is calibrated in the same process after int4_awq, the
+    model loader returns ``CompressedLinear`` layers instead of ``Linear``,
+    causing SmoothQuant / GPTQ to fail.
+
+    Running each calibration in a spawned subprocess gives it a clean Python
+    process with no inherited llmcompressor state.
+    """
+    import multiprocessing as mp
+
+    ctx = mp.get_context("spawn")
+    q: "mp.Queue[tuple[str, str]]" = ctx.Queue()
+    kwargs = dict(
+        model=model,
+        target=target,
+        calibration_jsonl=calibration_jsonl,
+        cache_dir=cache_dir,
+        num_samples=num_samples,
+        max_seq_len=max_seq_len,
+        num_gpus=num_gpus,
+    )
+    proc = ctx.Process(target=_quantize_worker, args=(q, kwargs))
+    proc.start()
+    proc.join()
+
+    if proc.exitcode != 0 and q.empty():
+        raise RuntimeError(
+            f"Quantization subprocess exited with code {proc.exitcode} "
+            "and no result — likely killed by OOM or signal."
+        )
+
+    status, value = q.get()
+    if status == "err":
+        raise RuntimeError(value)
+    return Path(value)
+
+
 def load_calibration_data(
     calibration_jsonl: Path | None,
     num_samples: int = 512,
