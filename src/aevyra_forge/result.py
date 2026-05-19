@@ -402,7 +402,7 @@ class ForgeStore:
                 try:
                     cwd = Path(_os.readlink("/proc/self/cwd"))
                 except OSError:
-                    cwd = Path("/tmp")
+                    cwd = Path(_os.getenv("TMPDIR") or _os.getenv("TEMP") or "/tmp")
             root = cwd / root
 
         self.root = root

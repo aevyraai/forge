@@ -73,7 +73,7 @@ def _count_linear_from_config(model_id: str) -> int | None:
     """
     try:
         from transformers import AutoConfig  # type: ignore[import-untyped]
-        cfg = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+        cfg = AutoConfig.from_pretrained(model_id, trust_remote_code=True)  # nosec B615 — user-supplied model ID; revision pinning not applicable
     except Exception:
         return None
 
@@ -400,7 +400,7 @@ def load_calibration_data(
     try:
         from datasets import load_dataset  # type: ignore[import-untyped]
 
-        ds = load_dataset(fallback_dataset, fallback_subset, split="train", streaming=True)
+        ds = load_dataset(fallback_dataset, fallback_subset, split="train", streaming=True)  # nosec B615 — fallback dataset is a well-known public corpus; revision pinning not applicable
         texts: list[str] = []
         for row in ds:
             text = row.get("text", "")  # type: ignore[union-attr]
@@ -517,13 +517,13 @@ def _load_model_and_tokenizer(model: str, num_gpus: int | None):
             "Layer 2 quantization requires: pip install 'aevyra-forge[quant]'"
         ) from exc
 
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)  # nosec B615 — user-supplied model ID
 
     device_map: str | dict = "auto"
     if num_gpus == 1:
         device_map = "cuda:0"
 
-    hf_model = AutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(  # nosec B615 — user-supplied model ID
         model,
         torch_dtype=torch.bfloat16,
         device_map=device_map,
@@ -597,12 +597,12 @@ def _quantize_int4_awq(
 
     prompts = load_calibration_data(calibration_jsonl, num_samples)
     num_samples = _cap_samples(prompts, num_samples)
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)  # nosec B615 — user-supplied model ID
 
     # Estimate layer count from HF config before loading weights — fast, no GPU needed
     num_linear = _count_linear_from_config(model)
 
-    hf_model = AutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(  # nosec B615 — user-supplied model ID
         model,
         device_map="auto",
         torch_dtype="auto",
@@ -699,9 +699,9 @@ def _quantize_int8(
 
     prompts = load_calibration_data(calibration_jsonl, num_samples)
     num_samples = _cap_samples(prompts, num_samples)
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)  # nosec B615 — user-supplied model ID
 
-    hf_model = AutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(  # nosec B615 — user-supplied model ID
         model,
         device_map="auto",
         torch_dtype="auto",
@@ -792,9 +792,9 @@ def _quantize_fp8(
             "Ensure dependencies are installed: pip install 'aevyra-forge[quant]'"
         ) from exc
 
-    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)  # nosec B615 — user-supplied model ID
 
-    hf_model = AutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(  # nosec B615 — user-supplied model ID
         model,
         device_map="auto",
         torch_dtype="auto",
