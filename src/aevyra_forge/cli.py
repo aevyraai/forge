@@ -226,6 +226,12 @@ def _setup_logging(verbose: bool) -> None:
         format="%(asctime)s %(levelname)-8s %(name)s — %(message)s",
         datefmt="%H:%M:%S",
     )
+    # Silence noisy third-party loggers that are never useful to end users.
+    # httpcore/httpx log every TCP probe during vLLM startup polling — at
+    # DEBUG level that's dozens of "Connection refused" lines before vLLM
+    # is ready. Keep them quiet unless the user explicitly sets the env var.
+    for _noisy in ("httpcore", "httpx", "urllib3", "asyncio"):
+        logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 
 def _detect_hardware(device: str):
