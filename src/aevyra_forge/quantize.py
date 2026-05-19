@@ -596,6 +596,13 @@ def _quantize_int4_awq(
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  INT4 AWQ checkpoint saved to %s", output_dir)
 
+    # Explicitly free the calibration model from GPU before returning so vLLM
+    # can start with a clean VRAM budget.
+    import gc
+    del hf_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
 
 def _quantize_int8(
     model: str,
@@ -679,6 +686,11 @@ def _quantize_int8(
 
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  INT8 checkpoint saved to %s", output_dir)
+
+    import gc
+    del hf_model
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def _quantize_fp8(
