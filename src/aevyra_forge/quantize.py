@@ -360,8 +360,18 @@ def _quantize_int4_awq(
         from llmcompressor.transformers import SparseAutoModelForCausalLM  # type: ignore[import-untyped]
         from transformers import AutoTokenizer  # type: ignore[import-untyped]
     except ImportError as exc:
+        # torchvision operator errors surface as ImportError via transformers.
+        # Check for the common Colab torch/torchvision mismatch first.
+        if "torchvision" in str(exc) or "nms" in str(exc):
+            raise ImportError(
+                "torch/torchvision version mismatch. "
+                "Text quantization does not need torchvision — fix with:\n"
+                "  pip uninstall -y torchvision\n"
+                "Then restart the runtime and re-run."
+            ) from exc
         raise ImportError(
-            "INT4 quantization requires: pip install 'aevyra-forge[quant]'"
+            f"INT4 quantization import failed: {exc}\n"
+            "Ensure dependencies are installed: pip install 'aevyra-forge[quant]'"
         ) from exc
 
     prompts = load_calibration_data(calibration_jsonl, num_samples)
