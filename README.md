@@ -125,6 +125,24 @@ View results:
 aevyra-forge report .forge/
 ```
 
+### Key CLI flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--max-experiments N` | 50 | Global experiment cap across all layers |
+| `--max-hours H` | 12.0 | Wall-clock time limit |
+| `--max-config-experiments N` | — | Cap Layer 1 config tuning at N experiments, then escalate to quant regardless of convergence |
+| `--max-quant-experiments N` | — | Cap Layer 2 quant experiments |
+| `--skip-config` | false | Skip Layer 1 entirely — go straight to Layer 2 quant |
+| `--skip-quant` | false | Skip Layer 2 quantization |
+| `--skip-kernel` | false | Skip Layer 3 kernel synthesis |
+| `--llm provider/model` | `anthropic/claude-sonnet-4-6` | LLM for the agent |
+| `--concurrency N` | 8 | Concurrent requests during bench (T4/A10: 8–16, A100/H100: 32–64) |
+| `--run-dir PATH` | `.forge` | Custom store directory |
+
+On constrained hardware (e.g. T4) where config search space is small, use
+`--max-config-experiments 3` to avoid burning time on Layer 1 before moving to quant.
+
 ```
 === Forge Report: .forge/runs/001_2026-05-13T04-10-00 ===
 
