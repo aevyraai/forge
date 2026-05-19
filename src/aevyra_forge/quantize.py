@@ -325,20 +325,29 @@ def _make_calibration_loader(
     num_samples: int,
     max_seq_len: int,
 ):
-    """Build a list of tokenized calibration samples for llm-compressor."""
-    import torch
+    """Build a HuggingFace Dataset of tokenized calibration samples for llm-compressor.
 
-    samples = []
+    llmcompressor >= 0.4 requires a datasets.Dataset (not a plain list) because
+    it calls dataset.column_names internally.  We tokenize here so the caller
+    doesn't need to pass a tokenizer to oneshot separately.
+    """
+    from datasets import Dataset  # type: ignore[import-untyped]
+
+    input_ids_list = []
+    attention_mask_list = []
     for prompt in prompts[:num_samples]:
         enc = tokenizer(
             prompt,
-            return_tensors="pt",
             max_length=max_seq_len,
             truncation=True,
             padding=False,
         )
-        samples.append({"input_ids": enc["input_ids"], "attention_mask": enc["attention_mask"]})
-    return samples
+        input_ids_list.append(enc["input_ids"])
+        attention_mask_list.append(enc["attention_mask"])
+
+    return Dataset.from_dict(
+        {"input_ids": input_ids_list, "attention_mask": attention_mask_list}
+    )
 
 
 def _quantize_int4_awq(
@@ -399,8 +408,6 @@ def _quantize_int4_awq(
         model=hf_model,
         dataset=samples,
         recipe=recipe,
-        max_seq_length=max_seq_len,
-        num_calibration_samples=num_samples,
         output_dir=str(output_dir),
         save_compressed=True,
     )
@@ -453,8 +460,6 @@ def _quantize_int8(
         model=hf_model,
         dataset=samples,
         recipe=recipe,
-        max_seq_length=max_seq_len,
-        num_calibration_samples=num_samples,
         output_dir=str(output_dir),
         save_compressed=True,
     )
@@ -514,8 +519,6 @@ def _quantize_fp8(
             model=hf_model,
             dataset=samples,
             recipe=recipe,
-            max_seq_length=max_seq_len,
-            num_calibration_samples=num_samples,
             output_dir=str(output_dir),
             save_compressed=True,
         )
