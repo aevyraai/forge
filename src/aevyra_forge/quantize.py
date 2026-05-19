@@ -170,13 +170,24 @@ class _QuantProgressHandler(logging.Handler):
 
 
 def _attach_progress(num_layers: int) -> _QuantProgressHandler:
-    """Silence llmcompressor's verbose loggers and attach the progress handler."""
+    """Silence llmcompressor's verbose loggers and attach the progress handler.
+
+    llmcompressor uses short top-level logger names ("compress",
+    "compress_module_list") rather than dotted sub-loggers, so we must
+    attach to each by exact name.
+    """
     handler = _QuantProgressHandler(num_layers)
     handler.setLevel(logging.DEBUG)
-    for name in ("llmcompressor", "compressed_tensors", "sparseml"):
+    _LLMC_LOGGERS = (
+        "llmcompressor",
+        "compressed_tensors",
+        "sparseml",
+        "compress",
+        "compress_module_list",
+    )
+    for name in _LLMC_LOGGERS:
         lg = logging.getLogger(name)
         lg.setLevel(logging.DEBUG)
-        # Remove existing handlers so they don't double-print
         lg.handlers = []
         lg.addHandler(handler)
         lg.propagate = False
@@ -186,11 +197,51 @@ def _attach_progress(num_layers: int) -> _QuantProgressHandler:
 def _detach_progress(handler: _QuantProgressHandler) -> None:
     """Restore normal propagation and print the summary line."""
     handler.close()
-    for name in ("llmcompressor", "compressed_tensors", "sparseml"):
+    _LLMC_LOGGERS = (
+        "llmcompressor",
+        "compressed_tensors",
+        "sparseml",
+        "compress",
+        "compress_module_list",
+    )
+    for name in _LLMC_LOGGERS:
         lg = logging.getLogger(name)
         lg.handlers = []
         lg.propagate = True
     print(handler.summary())
+
+
+def _silence_tqdm():
+    """Context manager: suppress llmcompressor's internal tqdm bars.
+
+    llmcompressor writes its per-layer Propagating/Calibrating tqdm bars
+    directly to stderr, bypassing the logging system.  We patch tqdm.tqdm
+    and tqdm.auto.tqdm to disable=True for the duration of the oneshot call,
+    then restore the originals.
+    """
+    import contextlib
+    import tqdm
+    import tqdm.auto
+
+    @contextlib.contextmanager
+    def _ctx():
+        _orig      = tqdm.tqdm
+        _orig_auto = tqdm.auto.tqdm
+
+        class _Disabled(tqdm.tqdm):
+            def __init__(self, *a, **kw):
+                kw["disable"] = True
+                super().__init__(*a, **kw)
+
+        tqdm.tqdm      = _Disabled
+        tqdm.auto.tqdm = _Disabled
+        try:
+            yield
+        finally:
+            tqdm.tqdm      = _orig
+            tqdm.auto.tqdm = _orig_auto
+
+    return _ctx()
 
 # ---------------------------------------------------------------------------
 # Public API
