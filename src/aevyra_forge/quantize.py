@@ -357,8 +357,7 @@ def _quantize_int4_awq(
     try:
         from llmcompressor import oneshot  # type: ignore[import-untyped]
         from llmcompressor.modifiers.quantization import GPTQModifier  # type: ignore[import-untyped]
-        from llmcompressor.transformers import SparseAutoModelForCausalLM  # type: ignore[import-untyped]
-        from transformers import AutoTokenizer  # type: ignore[import-untyped]
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
     except ImportError as exc:
         # torchvision operator errors surface as ImportError via transformers.
         # Check for the common Colab torch/torchvision mismatch first.
@@ -377,9 +376,12 @@ def _quantize_int4_awq(
     prompts = load_calibration_data(calibration_jsonl, num_samples)
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
-    hf_model = SparseAutoModelForCausalLM.from_pretrained(
+    # SparseAutoModelForCausalLM was removed in llmcompressor >= 0.4.
+    # The modern API uses standard AutoModelForCausalLM directly.
+    hf_model = AutoModelForCausalLM.from_pretrained(
         model,
         device_map="auto",
+        torch_dtype="auto",
         trust_remote_code=True,
     )
 
@@ -423,19 +425,20 @@ def _quantize_int8(
         from llmcompressor import oneshot  # type: ignore[import-untyped]
         from llmcompressor.modifiers.quantization import GPTQModifier  # type: ignore[import-untyped]
         from llmcompressor.modifiers.smoothquant import SmoothQuantModifier  # type: ignore[import-untyped]
-        from llmcompressor.transformers import SparseAutoModelForCausalLM  # type: ignore[import-untyped]
-        from transformers import AutoTokenizer  # type: ignore[import-untyped]
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ImportError(
-            "INT8 quantization requires: pip install 'aevyra-forge[quant]'"
+            f"INT8 quantization import failed: {exc}\n"
+            "Ensure dependencies are installed: pip install 'aevyra-forge[quant]'"
         ) from exc
 
     prompts = load_calibration_data(calibration_jsonl, num_samples)
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
-    hf_model = SparseAutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(
         model,
         device_map="auto",
+        torch_dtype="auto",
         trust_remote_code=True,
     )
 
@@ -477,18 +480,19 @@ def _quantize_fp8(
     try:
         from llmcompressor import oneshot  # type: ignore[import-untyped]
         from llmcompressor.modifiers.quantization import QuantizationModifier  # type: ignore[import-untyped]
-        from llmcompressor.transformers import SparseAutoModelForCausalLM  # type: ignore[import-untyped]
-        from transformers import AutoTokenizer  # type: ignore[import-untyped]
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ImportError(
-            "FP8 quantization requires: pip install 'aevyra-forge[quant]'"
+            f"FP8 quantization import failed: {exc}\n"
+            "Ensure dependencies are installed: pip install 'aevyra-forge[quant]'"
         ) from exc
 
     tokenizer = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 
-    hf_model = SparseAutoModelForCausalLM.from_pretrained(
+    hf_model = AutoModelForCausalLM.from_pretrained(
         model,
         device_map="auto",
+        torch_dtype="auto",
         trust_remote_code=True,
     )
 
