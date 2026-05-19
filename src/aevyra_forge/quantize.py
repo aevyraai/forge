@@ -582,6 +582,10 @@ def _quantize_int4_awq(
             last_exc = exc
             torch.cuda.empty_cache()
             logger.debug("INT4 calibration attempt failed (seq_len=%d): %s", seq_len, exc)
+            # Modifier state errors mean the model was partially mutated in-place —
+            # retrying with a smaller seq_len won't fix it, bail immediately.
+            if "already been initialized" in str(exc):
+                break
     else:
         raise RuntimeError(
             f"INT4 calibration failed on all sequence length attempts {seq_len_schedule}. "
@@ -665,6 +669,8 @@ def _quantize_int8(
             last_exc = exc
             torch.cuda.empty_cache()
             logger.debug("INT8 calibration attempt failed (seq_len=%d): %s", seq_len, exc)
+            if "already been initialized" in str(exc):
+                break
     else:
         raise RuntimeError(
             f"INT8 calibration failed on all sequence length attempts {seq_len_schedule}. "

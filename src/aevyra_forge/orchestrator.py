@@ -802,6 +802,16 @@ class Orchestrator:
                 logger.info(
                     "forge │  L2 [%s] no shortcut — calibrating (~%.0fs)", chosen_method, cost_s
                 )
+                # Stop vLLM before calibration so it releases VRAM — accelerate
+                # will otherwise partially offload the calibration model to CPU,
+                # causing tensor device mismatches during forward passes.
+                self._stop_runner()
+                import gc as _gc
+                import torch as _torch
+                _gc.collect()
+                if _torch.cuda.is_available():
+                    _torch.cuda.empty_cache()
+
                 t0 = time.time()
                 cache_dir = _Path(".forge/quant_cache")
                 try:
