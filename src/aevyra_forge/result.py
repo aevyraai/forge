@@ -402,7 +402,7 @@ class ForgeStore:
                 try:
                     cwd = Path(_os.readlink("/proc/self/cwd"))
                 except OSError:
-                    cwd = Path(_os.getenv("TMPDIR") or _os.getenv("TEMP") or "/tmp")
+                    cwd = Path(_os.getenv("TMPDIR") or _os.getenv("TEMP") or "/tmp")  # nosec B108 — last-resort fallback when CWD inode is deleted (Colab FUSE); not a temp file race
             root = cwd / root
 
         self.root = root
