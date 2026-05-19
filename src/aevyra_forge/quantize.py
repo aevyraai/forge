@@ -169,25 +169,28 @@ class _QuantProgressHandler(logging.Handler):
         )
 
 
-def _attach_progress(num_layers: int) -> _QuantProgressHandler:
-    """Silence llmcompressor's verbose loggers and attach the progress handler.
+_LLMC_LOGGERS = (
+    "llmcompressor",
+    "compressed_tensors",
+    "sparseml",
+    "compress",
+    "compress_module_list",
+)
 
-    llmcompressor uses short top-level logger names ("compress",
-    "compress_module_list") rather than dotted sub-loggers, so we must
-    attach to each by exact name.
+
+def _attach_progress(num_layers: int) -> _QuantProgressHandler:
+    """Attach progress handler and silence llmcompressor INFO/METRIC noise.
+
+    Jupyter routes logging through its own output capture, not stderr, so
+    redirect_stderr has no effect.  Setting level=WARNING blocks INFO/METRIC
+    records at the source — no handler ever sees them.  Our handler still
+    receives WARNING+ so real errors surface.
     """
     handler = _QuantProgressHandler(num_layers)
-    handler.setLevel(logging.DEBUG)
-    _LLMC_LOGGERS = (
-        "llmcompressor",
-        "compressed_tensors",
-        "sparseml",
-        "compress",
-        "compress_module_list",
-    )
+    handler.setLevel(logging.WARNING)
     for name in _LLMC_LOGGERS:
         lg = logging.getLogger(name)
-        lg.setLevel(logging.DEBUG)
+        lg.setLevel(logging.WARNING)   # drops INFO / DEBUG / METRIC entirely
         lg.handlers = []
         lg.addHandler(handler)
         lg.propagate = False
@@ -197,15 +200,9 @@ def _attach_progress(num_layers: int) -> _QuantProgressHandler:
 def _detach_progress(handler: _QuantProgressHandler) -> None:
     """Restore normal propagation and print the summary line."""
     handler.close()
-    _LLMC_LOGGERS = (
-        "llmcompressor",
-        "compressed_tensors",
-        "sparseml",
-        "compress",
-        "compress_module_list",
-    )
     for name in _LLMC_LOGGERS:
         lg = logging.getLogger(name)
+        lg.setLevel(logging.WARNING)   # leave at WARNING — no need to re-flood
         lg.handlers = []
         lg.propagate = True
     print(handler.summary())
@@ -225,23 +222,33 @@ def _cap_samples(prompts: list[str], requested: int) -> int:
 
 
 def _silence_llmcompressor():
-    """Context manager: suppress all llmcompressor stderr output during oneshot.
+    """Context manager: suppress all llmcompressor log noise during oneshot.
 
-    llmcompressor's tqdm bars and log lines both go to stderr.  Patching
-    tqdm.tqdm after import has no effect because llmcompressor already
-    captured the reference via ``from tqdm.auto import tqdm``.  Redirecting
-    stderr to /dev/null is the only reliable cross-version approach.
+    Two-layer defence:
 
-    Our own progress bar (tqdm on stdout) and print() calls are unaffected.
+    1. ``logging.disable(logging.INFO)`` — global override that Python checks
+       *before* any logger's own level.  llmcompressor resets its loggers
+       internally during oneshot(); this can't be bypassed because it applies
+       to every logger regardless of their individual level setting.
+       WARNING+ records still surface (real errors propagate).
+
+    2. ``redirect_stderr`` to /dev/null — catches any tqdm bars or raw
+       writes that go directly to stderr rather than through logging.
+
+    Our own print() calls and tqdm bars (stdout) are unaffected.
     """
     import contextlib
     import os
 
     @contextlib.contextmanager
     def _ctx():
-        with open(os.devnull, "w") as _null:
-            with contextlib.redirect_stderr(_null):
-                yield
+        logging.disable(logging.INFO)   # global: blocks DEBUG + INFO everywhere
+        try:
+            with open(os.devnull, "w") as _null:
+                with contextlib.redirect_stderr(_null):
+                    yield
+        finally:
+            logging.disable(logging.NOTSET)   # restore full logging
 
     return _ctx()
 
@@ -585,21 +592,15 @@ def _quantize_int4_awq(
         trust_remote_code=True,
     )
 
-    samples = _make_calibration_loader(prompts, tokenizer, num_samples, max_seq_len)
-
     # W4A16: 4-bit weights, 16-bit activations — compatible with vLLM's
     # AWQ kernel on any GPU (no SM requirement beyond baseline CUDA support).
-    # Note: sequential_targets="Linear" causes a TypeError on GQA models
-    # (Qwen2.5, Llama 3) because the graph tracer gets confused by None
-    # outputs from k/v projections with fewer heads than q. We control
-    # memory instead by keeping max_seq_len short (see caller).
     recipe = GPTQModifier(
         targets="Linear",
         scheme="W4A16",
         ignore=["lm_head"],
     )
 
-    # Count Linear layers to size the progress bar (excludes lm_head)
+    import torch
     import torch.nn as nn
     num_linear = sum(
         1 for name, m in hf_model.named_modules()
@@ -610,18 +611,38 @@ def _quantize_int4_awq(
     print(f"  ├─ {len(prompts)} calibration prompts per layer")
     print(f"  ├─ Per layer: propagate activations → compute W4A16 scale factors → compress")
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.5 / 60))} min on T4\n")
-    _handler = _attach_progress(num_linear)
-    try:
-        with _silence_llmcompressor():
-            oneshot(
-                model=hf_model,
-                dataset=samples,
-                recipe=recipe,
-                output_dir=str(output_dir),
-                save_compressed=True,
-            )
-    finally:
-        _detach_progress(_handler)
+
+    # Retry with progressively shorter sequences on OOM or graph-tracing errors.
+    # Users should never have to tune max_seq_len manually — Forge figures it out.
+    seq_len_schedule = [max_seq_len, 256, 128]
+    last_exc: Exception | None = None
+    for seq_len in seq_len_schedule:
+        if seq_len < max_seq_len:
+            print(f"  ↺  Retrying with max_seq_len={seq_len} to reduce GPU memory pressure...")
+        samples = _make_calibration_loader(prompts, tokenizer, num_samples, seq_len)
+        _handler = _attach_progress(num_linear)
+        try:
+            with _silence_llmcompressor():
+                oneshot(
+                    model=hf_model,
+                    dataset=samples,
+                    recipe=recipe,
+                    output_dir=str(output_dir),
+                    save_compressed=True,
+                )
+            _detach_progress(_handler)
+            break  # success
+        except (torch.cuda.OutOfMemoryError, TypeError, RuntimeError) as exc:
+            _detach_progress(_handler)
+            last_exc = exc
+            torch.cuda.empty_cache()
+            logger.debug("INT4 calibration attempt failed (seq_len=%d): %s", seq_len, exc)
+    else:
+        raise RuntimeError(
+            f"INT4 calibration failed on all sequence length attempts {seq_len_schedule}. "
+            f"Last error: {last_exc}\n"
+            "Consider using a smaller model or a GPU with more VRAM."
+        ) from last_exc
 
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  INT4 AWQ checkpoint saved to %s", output_dir)
@@ -662,13 +683,12 @@ def _quantize_int8(
         trust_remote_code=True,
     )
 
-    samples = _make_calibration_loader(prompts, tokenizer, num_samples, max_seq_len)
-
     recipe = [
         SmoothQuantModifier(smoothing_strength=0.8),
         GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
     ]
 
+    import torch
     import torch.nn as nn
     num_linear = sum(
         1 for name, m in hf_model.named_modules()
@@ -679,18 +699,35 @@ def _quantize_int8(
     print(f"  ├─ {len(prompts)} calibration prompts per layer")
     print(f"  ├─ Per layer: smooth activations → compute W8A8 scale factors → compress")
     print(f"  └─ Estimated time: ~{max(1, int(num_linear * 1.0 / 60))} min on T4\n")
-    _handler = _attach_progress(num_linear)
-    try:
-        with _silence_llmcompressor():
-            oneshot(
-                model=hf_model,
-                dataset=samples,
-                recipe=recipe,
-                output_dir=str(output_dir),
-                save_compressed=True,
-            )
-    finally:
-        _detach_progress(_handler)
+
+    seq_len_schedule = [max_seq_len, 256, 128]
+    last_exc: Exception | None = None
+    for seq_len in seq_len_schedule:
+        if seq_len < max_seq_len:
+            print(f"  ↺  Retrying with max_seq_len={seq_len} to reduce GPU memory pressure...")
+        samples = _make_calibration_loader(prompts, tokenizer, num_samples, seq_len)
+        _handler = _attach_progress(num_linear)
+        try:
+            with _silence_llmcompressor():
+                oneshot(
+                    model=hf_model,
+                    dataset=samples,
+                    recipe=recipe,
+                    output_dir=str(output_dir),
+                    save_compressed=True,
+                )
+            _detach_progress(_handler)
+            break
+        except (torch.cuda.OutOfMemoryError, TypeError, RuntimeError) as exc:
+            _detach_progress(_handler)
+            last_exc = exc
+            torch.cuda.empty_cache()
+            logger.debug("INT8 calibration attempt failed (seq_len=%d): %s", seq_len, exc)
+    else:
+        raise RuntimeError(
+            f"INT8 calibration failed on all sequence length attempts {seq_len_schedule}. "
+            f"Last error: {last_exc}"
+        ) from last_exc
 
     tokenizer.save_pretrained(str(output_dir))
     logger.info("quant │  INT8 checkpoint saved to %s", output_dir)
