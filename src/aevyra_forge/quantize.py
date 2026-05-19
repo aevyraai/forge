@@ -84,7 +84,8 @@ class _QuantProgressHandler(logging.Handler):
       Calibrating  [████████████----]  28/40 layers  err=2.1  2.3s/layer  ETA 0:00:27
     """
 
-    _RE_LAYER = _re.compile(r"Quantizing\s+([\w./]+)\s+using")
+    # "Quantizing model.layers.0.self_attn.k_proj" — no trailing "using ..."
+    _RE_LAYER = _re.compile(r"Quantizing\s+([\w.]+)\s*$")
     _RE_TIME  = _re.compile(r"time\s+([\d.]+)s")
     _RE_ERROR = _re.compile(r"error\s+([\d.]+)")
 
@@ -104,45 +105,29 @@ class _QuantProgressHandler(logging.Handler):
         except ImportError:
             self._bar = None
         self._current_layer = ""
-        self._pending_time: float | None = None
-        self._pending_error: float | None = None
 
     def emit(self, record: logging.LogRecord) -> None:
         msg = record.getMessage()
 
+        # Each "Quantizing X" line = one Linear module starting — advance the bar
         m = self._RE_LAYER.search(msg)
         if m:
-            self._flush_pending()
-            self._current_layer = m.group(1)
+            self._current_layer = m.group(1).split(".")[-1]   # e.g. "k_proj"
+            if self._bar is not None:
+                self._bar.set_postfix_str(self._current_layer)
+                self._bar.update(1)
             return
 
-        m = self._RE_TIME.search(msg)
-        if m:
-            self._pending_time = float(m.group(1))
-
-        m = self._RE_ERROR.search(msg)
-        if m:
-            self._pending_error = float(m.group(1))
-
-        # A "Compressed module size" line signals end of a layer
-        if "Compressed module size" in msg:
-            self._flush_pending()
-
-    def _flush_pending(self) -> None:
-        if self._pending_time is None:
-            return
-        t = self._pending_time
-        e = self._pending_error or 0.0
-        if self._bar is not None:
-            self._bar.set_postfix_str(
-                f"err={e:.2f}  {t:.1f}s/layer"
-            )
-            self._bar.update(1)
-        self._pending_time = None
-        self._pending_error = None
+        # METRIC lines carry timing/error — update postfix without advancing
+        t_match = self._RE_TIME.search(msg)
+        e_match = self._RE_ERROR.search(msg)
+        if (t_match or e_match) and self._bar is not None:
+            t = float(t_match.group(1)) if t_match else 0.0
+            e = float(e_match.group(1)) if e_match else 0.0
+            if t or e:
+                self._bar.set_postfix_str(f"{self._current_layer}  err={e:.2f}  {t:.1f}s")
 
     def close(self) -> None:
-        self._flush_pending()
         if self._bar is not None:
             self._bar.close()
         super().close()
