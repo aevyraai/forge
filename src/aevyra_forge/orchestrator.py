@@ -766,7 +766,16 @@ class Orchestrator:
                 and e.agent_decision.mutation.get("layer") == "quant"
                 and not e.id.startswith("quant-fail-")  # calibration failures are retryable
             }
-            remaining = [m for m in available_methods if m not in tried_methods]
+            # Methods that have failed calibration at least once — don't retry
+            # indefinitely; one retry is enough to rule out transient errors.
+            failed_methods = {
+                e.agent_decision.mutation.get("changes", {}).get("method")
+                for e in history
+                if e.agent_decision
+                and e.agent_decision.mutation.get("layer") == "quant"
+                and e.id.startswith("quant-fail-")
+            }
+            remaining = [m for m in available_methods if m not in tried_methods and m not in failed_methods]
             if not remaining:
                 logger.info("forge │  L2 all available methods tried — exiting quant layer")
                 break
