@@ -101,6 +101,12 @@ def main() -> None:
         dry_run: bool = typer.Option(
             False, "--dry-run", help="Skip vLLM; use synthetic bench results"
         ),
+        skip_quant: bool = typer.Option(
+            False, "--skip-quant", help="Skip Layer 2 quantization even after Layer 1 converges"
+        ),
+        skip_kernel: bool = typer.Option(
+            False, "--skip-kernel", help="Skip Layer 3 kernel synthesis"
+        ),
         verbose: bool = typer.Option(False, "--verbose", "-v"),
     ) -> None:
         """Run or resume an autotune session.
@@ -137,6 +143,8 @@ def main() -> None:
             min_improvement_pct=min_improvement_pct,
             run_dir=run_dir,
             dry_run=dry_run,
+            skip_quant=skip_quant,
+            skip_kernel=skip_kernel,
         )
 
     # ------------------------------------------------------------------
@@ -332,6 +340,8 @@ def _run_tune(
     min_improvement_pct: float,
     run_dir: "Path | None",
     dry_run: bool,
+    skip_quant: bool = False,
+    skip_kernel: bool = False,
 ) -> None:
 
     from aevyra_forge.llm import resolve_llm
@@ -360,6 +370,12 @@ def _run_tune(
     llm = resolve_llm(llm_provider)
     store = ForgeStore(run_dir or ".forge")
 
+    skip_layers: list[str] = []
+    if skip_quant:
+        skip_layers.append("quant")
+    if skip_kernel:
+        skip_layers.append("kernel")
+
     forge_config = ForgeConfig(
         max_experiments=max_experiments,
         max_wall_clock_hours=max_hours,
@@ -367,6 +383,7 @@ def _run_tune(
         accuracy_floor=accuracy_floor,
         min_improvement_pct=min_improvement_pct,
         dry_run=dry_run,
+        skip_layers=skip_layers,
     )
 
     if dry_run:
