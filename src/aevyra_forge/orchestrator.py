@@ -882,13 +882,18 @@ class Orchestrator:
                     history = run_handle.history()
                     continue  # agent will see the failure and pick a different method
 
-            # Benchmark the quantized model
+            # Benchmark the quantized model.
+            # Lower gpu_memory_utilization slightly for quant bench — the
+            # calibration model may leave residual CUDA allocator state that
+            # gc+empty_cache can't fully reclaim, so we need a small buffer.
             quant_recipe = copy.deepcopy(current_recipe)
             quant_recipe.model = quant_model_id
             quant_recipe.quant = target_quant
             quant_recipe.parent_id = current_recipe.id
             quant_recipe.generation = current_recipe.generation + 1
             quant_recipe.id = str(uuid.uuid4())[:8]
+            if quant_recipe.config.gpu_memory_utilization > 0.85:
+                quant_recipe.config.gpu_memory_utilization = 0.85
 
             exp = self._run_one(quant_recipe, agent_decision=decision)
 

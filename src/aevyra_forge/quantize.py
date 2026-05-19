@@ -597,11 +597,17 @@ def _quantize_int4_awq(
     logger.info("quant │  INT4 AWQ checkpoint saved to %s", output_dir)
 
     # Explicitly free the calibration model from GPU before returning so vLLM
-    # can start with a clean VRAM budget.
+    # can start with a clean VRAM budget, and reset llmcompressor session state
+    # so subsequent calibrations don't inherit CompressedLinear layer mappings.
     import gc
     del hf_model
     gc.collect()
     torch.cuda.empty_cache()
+    try:
+        from llmcompressor import active_session  # type: ignore[import-untyped]
+        active_session().reset()
+    except Exception:
+        pass
 
 
 def _quantize_int8(
@@ -691,6 +697,11 @@ def _quantize_int8(
     del hf_model
     gc.collect()
     torch.cuda.empty_cache()
+    try:
+        from llmcompressor import active_session  # type: ignore[import-untyped]
+        active_session().reset()
+    except Exception:
+        pass
 
 
 def _quantize_fp8(
