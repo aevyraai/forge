@@ -152,10 +152,11 @@ def _calibration_progress(hf_model, num_layers: int):
 
 
 def _silence_llmcompressor():
-    """Suppress llmcompressor's raw stderr output (tqdm bars, direct writes).
+    """Suppress llmcompressor's raw stderr output during oneshot().
 
-    We no longer route log records through a custom handler, so this only
-    needs to silence what llmcompressor writes directly to stderr.
+    Redirects stderr to /dev/null to catch tqdm bars and any direct writes
+    llmcompressor makes outside of Python's logging system.
+    Our progress bar writes to stdout so it is unaffected.
     """
 
     @contextlib.contextmanager
