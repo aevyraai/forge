@@ -229,6 +229,11 @@ class Orchestrator:
                     continue
                 # ─────────────────────────────────────────────────────────────
 
+                # ── Layer 3: kernel (not yet implemented) ────────────────────
+                if current_layer == "kernel":
+                    break
+                # ─────────────────────────────────────────────────────────────
+
                 # Periodic re-exploration: reset to global best every N experiments
                 # so the agent can explore branches it couldn't reach from the
                 # current greedy path.
