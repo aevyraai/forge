@@ -589,10 +589,13 @@ def _quantize_int4_awq(
 
     # W4A16: 4-bit weights, 16-bit activations — compatible with vLLM's
     # AWQ kernel on any GPU (no SM requirement beyond baseline CUDA support).
+    # sequential_targets="Linear" forces one Linear layer at a time through
+    # the calibration pipeline, avoiding OOM on memory-constrained GPUs (T4).
     recipe = GPTQModifier(
         targets="Linear",
         scheme="W4A16",
         ignore=["lm_head"],
+        sequential_targets="Linear",
     )
 
     # Count Linear layers to size the progress bar (excludes lm_head)
@@ -662,7 +665,7 @@ def _quantize_int8(
 
     recipe = [
         SmoothQuantModifier(smoothing_strength=0.8),
-        GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"]),
+        GPTQModifier(targets="Linear", scheme="W8A8", ignore=["lm_head"], sequential_targets="Linear"),
     ]
 
     import torch.nn as nn
